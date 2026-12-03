@@ -45,6 +45,50 @@
 | Windows compatibility fixes | ✅ Done | ASCII output for cp1252, robust proxy path resolution |
 | **End-to-end banking demo run** | ✅ **VERIFIED** | mock and proxy-command paths validated |
 
+### Hoàn thiện sau hackathon (Nov 2026)
+
+| Hạng mục | Trạng thái | Ghi chú |
+|--------|-----------|---------|
+| Mock LLM trả unified diff thật | ✅ Done | Bỏ nội dung file hard-code trong `patch_applier.py`; mock đi qua Patch Gate thật |
+| `patch_applier.py` tổng quát | ✅ Done | `git apply` (tắt repo discovery) + fallback Python all-or-nothing |
+| Fresh sandbox mỗi attempt | ✅ Done | Trước đây attempt 2 bị áp lên code đã bị attempt 1 sửa |
+| Baseline test run | ✅ Done | Chứng minh test tái hiện bug trước khi vá |
+| Gửi `optimized_context` cho LLM | ✅ Done | Trước đây gửi nhầm `raw_context` |
+| Fix bypass Patch Gate | ✅ Done | `lstrip('./')` biến `../x` → `x`, `.env` → `env` |
+| `policy.yaml` đọc thật + `allowed_target_files` | ✅ Done | Policy tìm theo cwd rồi tới engine root |
+| JSON trace mỗi pipeline step | ✅ Done | `run_log.json` → `trace`, `attempt_history`, `gates` |
+| `llm/factory.py` + trích diff từ markdown | ✅ Done | Chọn backend lúc chạy, không lúc import |
+| CLI exit code | ✅ Done | 0 pass / 1 review / 2 input lỗi (extension dựa vào code của bước apply) |
+| Engine test suite | ✅ Done | `tests/` — 48 tests |
+| CI GitHub Actions | ✅ Done | `.github/workflows/ci.yml` (Ubuntu + Windows) |
+| Khôi phục bug demo banking | ✅ Done | Source đã bị `--apply-source` sửa mất |
+
+### Context & Localization (Nov 2026)
+
+| Hạng mục | Trạng thái | Ghi chú |
+|--------|-----------|---------|
+| (1) AST symbol slicing | ✅ Done | `context/symbol_slicer.py` — demo banking: tiết kiệm 0.7% → ~29% |
+| (2) Failing tests read-only trong context | ✅ Done | Tách `context.forbidden_files` / `patch.forbidden_files` |
+| (3) Reverse import graph + chọn test theo graph | ✅ Done | `graph/project_graph.py`; callers được slice theo symbol |
+| (4) SBFL (Ochiai) | ✅ Done | `localize/sbfl_plugin.py` (sys.settrace, không cần `coverage`) |
+| (5) BM25 + vector search + RRF | ✅ Done | `retrieval/`; `--file` giờ optional; `python -m assembly_line.localize` |
+| Benchmark định lượng (recall@k, pass rate) | ✅ Done | `tools/benchmark.py` — mutation-based; demo: fused top-1 78% / top-3 100%. Demo nhỏ (9 mutant bị bắt) → cần bộ bug lớn hơn |
+
+### Gates & tự động hoá (Nov 2026)
+
+| Hạng mục | Trạng thái | Ghi chú |
+|--------|-----------|---------|
+| Regression Gate | ✅ Done | Chạy suite rộng trước/sau patch; chỉ fail khi có test *mới* hỏng |
+| Coverage Gate (dòng thay đổi) | ✅ Done | Tái dùng tracer SBFL trong chính lần chạy test; `warn`/`enforce` |
+| Static Gate + giới hạn kích thước diff | ✅ Done | compile + ruff/mypy (nếu có), chỉ tính lỗi mới; `max_files`, `max_changed_lines` |
+| Self-healing gửi kèm patch trước + traceback chi tiết | ✅ Done | Prompt tách phần ổn định / phần thay đổi |
+| Reproduction Gate | ✅ Done | `off/warn/generate/require`; test tái hiện chỉ nằm trong sandbox |
+| Multi-candidate | ✅ Done | `num_candidates`, đánh giá song song, patch nhỏ nhất pass thắng |
+| Backend Claude | ✅ Done | `llm/claude_client.py` (Anthropic SDK, prompt caching, refusal fallback) |
+| Cache phân tích | ✅ Done | Import graph + chunks, khoá theo mtime/size, ngoài project |
+| GitHub Action từ issue | ✅ Done | Label `ai-fix` → pipeline → PR nếu mọi gate pass |
+| Hỗ trợ JS/TS | ⏳ Next | Cần graph/slicer/SBFL/test runner riêng (tree-sitter + jest/vitest) |
+
 ---
 
 ## Phân công theo người

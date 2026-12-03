@@ -1,315 +1,410 @@
 # AI Code Assembly Line
 
-> **A validation harness that prevents AI-generated code from entering an enterprise codebase without human-controlled checkpoints.**
+> **A validation harness that prevents AI-generated code from entering a codebase without human-controlled checkpoints.**
 
-Every patch proposed by an AI model must pass four gates before it earns a `READY_FOR_HUMAN_REVIEW` stamp:
+Every patch proposed by an AI model must pass a chain of gates before it earns a `READY_FOR_HUMAN_REVIEW` stamp:
 
 ```
-Context Gate → Patch Gate → Test Gate → Evidence Gate
+Context → Reproduction → Patch → Static → Test → Coverage → Regression → Evidence
 ```
 
 ---
 
 ## The Problem
 
-AI coding assistants generate code fast — but enterprises can't blindly merge AI patches:
+AI coding assistants generate code fast — but teams can't blindly merge AI patches:
 
-- **Hallucination** — AI may miss edge cases (e.g. `None` inputs)
-- **Context overload** — sending an entire codebase to an LLM is wasteful and unreliable
-- **No audit trail** — who approved the patch? What tests passed?
-- **No self-correction** — if the patch breaks tests, a human has to manually intervene
-
----
+- **Hallucination** — the model may miss edge cases
+- **Context overload** — sending a whole codebase to an LLM is wasteful and unreliable
+- **No audit trail** — who approved the patch? Which tests passed?
+- **No self-correction** — if the patch breaks tests, a human has to step in
 
 ## The Solution
 
-An **Autonomous Assembly Line** that orchestrates AI patching with built-in validation and self-healing:
-
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                    AI Code Assembly Line                     │
-│                                                             │
-│  [1] Import Scanner  ──► find related files (1-hop graph)  │
-│  [2] Context Builder ──► prune noise, optimise token usage  │
-│  [3] LLM Backend     ──► mock / Copilot API / local bridge  │
-│  [4] Patch Applier   ──► write to isolated sandbox          │
-│  [5] Test Runner     ──► run pytest, capture result         │
-│       │ FAIL                                                │
-│  [6] Self-Healing    ──► feed error back → retry (max 3×)  │
-│       │ PASS                                                │
-│  [7] Evidence Report ──► patch.diff + report.md + log.json │
-└─────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────┐
+│                         AI Code Assembly Line                         │
+│                                                                      │
+│  [0] Localizer       ──► (no --file) BM25 + vector + SBFL, RRF       │
+│  [1] Sandbox         ──► copy project, baseline tests, graph-        │
+│                          based test selection                        │
+│  [2] Project Graph   ──► deps (imports) + callers (reverse)          │  Context
+│  [3] Context Builder ──► AST symbol slicing, failing tests           │  Gate
+│                          (read-only), firewall, prune, tokens        │
+│      Reproduction    ──► baseline must fail; else warn / generate a  │  Reproduction
+│                          failing test (Claude) / stop                │  Gate
+│  [4] LLM Backend     ──► mock / Claude / Copilot / VS Code bridge,   │
+│                          N candidates per attempt (optional)         │
+│      Patch Validator ──► diff format, paths, policy, size limits     │  Patch Gate
+│      Static checks   ──► compile + ruff / mypy (new findings only)   │  Static Gate
+│  [5] Test Runner     ──► FRESH sandbox per candidate, pytest + line  │  Test Gate
+│                          tracing                                     │
+│      Coverage        ──► changed lines executed by the tests?        │  Coverage Gate
+│      Regression      ──► broader suite: no new failures vs baseline  │  Regression Gate
+│       │ FAIL                                                         │
+│  [6] Self-Healing    ──► detailed failure + the previous patch back  │
+│       │ PASS              to the model (max_attempts, default 3)     │
+│  [7] Evidence Report ──► patch.diff + report.md + run_log.json       │  Evidence Gate
+└──────────────────────────────────────────────────────────────────────┘
 ```
 
-**Key properties:**
-- Patches are validated in an isolated sandbox before any source apply decision
-- Self-healing loop retries up to **3 times**, feeding pytest error output back to the LLM each attempt
-- Full **audit trail** written to `outputs/` after every run
-- No external LLM API needed — deterministic mock for reliable demos
-- A local proxy command can be used as an LLM bridge when the Python CLI cannot call an API directly
-- Auto-detect mode can run pytest first, discover failing files, then launch fix pipeline per file
-- Extension single-flow mode includes a fail-fast Precheck Gate before model invocation
+**Key properties**
+
+- The source tree is never modified unless all gates pass **and** `--apply-source` is given (the VS Code extension asks the user first).
+- Each attempt is applied to a fresh copy of the original source, so every patch is evaluated exactly as the model proposed it.
+- A baseline test run on the unpatched code proves the tests actually reproduce the bug.
+- The Patch Gate blocks path traversal, `.env`/keys/secrets, tests, configs and anything outside `patch.allowed_target_files` and the run scope.
+- The context is **symbol-sliced**: dependencies contribute only the functions/methods the target uses,
+  callers only the functions that reference the target, and failing tests are shown **read-only**.
+- Without `--file`, the engine **locates the faulty file** by fusing hybrid code search
+  (BM25 + vectors) with spectrum-based fault localisation (Ochiai) using Reciprocal Rank Fusion.
+- Model output is normalised (markdown fences and prose are stripped) before validation.
+- Full audit trail (gates, per-attempt history, timed trace, patch SHA-256) in `outputs/`.
+- A passing patch must also not break tests that passed before it (**Regression Gate**: the broader suite
+  is run before and after; pre-existing failures are reported, not blamed on the patch).
+- The tests must actually execute the changed lines (**Coverage Gate**, reusing the SBFL line tracer during
+  the normal test run). `warn` by default, `enforce` to reject and self-heal.
+- If the tests already pass on unpatched code they prove nothing: the **Reproduction Gate** warns, or asks the
+  model for a failing reproduction test (sandbox only), or stops the run (`reproduction.mode`).
+- Self-healing sends the model the `--tb=short` failure details **and its own previous patch**.
+- Optional multi-candidate mode: N patches per attempt, evaluated in parallel, the smallest passing one wins.
+- Deterministic mock LLM for reproducible demos; real backends via Claude (Anthropic SDK), Copilot API or a
+  local VS Code Language Model bridge.
 
 ---
 
 ## Project Structure
 
 ```
-ai-code-assembly-line/
 ├── src/assembly_line/
-│   ├── main.py                  # CLI entry point
-│   ├── orchestrator.py          # 7-step pipeline coordinator
+│   ├── main.py                    # CLI entry point (exit code 0 = ready for review)
+│   ├── orchestrator.py            # 7-step pipeline + self-healing loop
+│   ├── attempt.py                 # one candidate through Patch/Static/Test/Coverage/Regression gates
+│   ├── cache.py                   # per-file analysis cache (mtime/size keyed, outside the project)
+│   ├── gates/
+│   │   ├── static_gate.py         # compile + optional ruff/mypy, new findings only
+│   │   └── coverage_gate.py       # changed executable lines vs. traced lines
 │   ├── graph/
-│   │   └── import_scanner.py    # AST-based 1-hop import scan
+│   │   ├── import_scanner.py      # AST multi-hop import scan (regex fallback on SyntaxError)
+│   │   └── project_graph.py       # project-wide forward/reverse import graph, test selection
 │   ├── context/
-│   │   ├── context_builder.py   # prune comments, build context string
-│   │   └── token_meter.py       # token estimation (len // 4)
+│   │   ├── context_firewall.py    # keep secrets / outside files out of the prompt
+│   │   ├── symbol_slicer.py       # AST slicing: used symbols, callers, failing tests, focus
+│   │   ├── context_builder.py     # assemble raw + optimized context
+│   │   └── token_meter.py         # token estimate (len // 4)
 │   ├── llm/
-│   │   ├── mock_client.py       # deterministic mock LLM
-│   │   └── copilot_client.py    # optional real Copilot API client
+│   │   ├── factory.py             # backend selection + diff extraction from model output
+│   │   ├── mock_client.py         # deterministic mock returning real unified diffs
+│   │   ├── claude_client.py       # Claude via the Anthropic SDK (+ reproduction tests)
+│   │   ├── copilot_client.py      # Copilot chat completions API
+│   │   └── proxy_client.py        # local proxy-command backend (VS Code LM bridge)
 │   ├── patch/
-│   │   └── patch_applier.py     # apply patch to sandbox
+│   │   ├── patch_validator.py     # Patch Gate rules
+│   │   └── patch_applier.py       # git apply, pure-Python all-or-nothing fallback
 │   ├── sandbox/
-│   │   ├── test_runner.py       # run pytest, extract error summary
-│   │   └── docker_runner.py     # optional Docker sandbox runner
-│   └── report/
-│       └── evidence_report.py   # write audit artefacts
-├── demo_project/
-│   ├── app/
-│   │   ├── banking/payment_service.py   # buggy transfer rule
-│   │   └── inventory/                   # second demo domain
-│   └── tests/                           # banking + inventory tests
+│   │   ├── test_runner.py         # pytest runner + error summary for self-healing
+│   │   ├── docker_runner.py       # optional Docker sandbox (network disabled)
+│   │   └── workspace.py           # disposable project copies, no bytecode written
+│   ├── retrieval/
+│   │   ├── chunker.py             # AST chunks (function / method / class / module)
+│   │   └── search.py              # tokenizer, BM25, embedders, RRF, HybridSearcher
+│   ├── localize/
+│   │   ├── sbfl_plugin.py         # pytest plugin: per-test line coverage (sys.settrace)
+│   │   ├── sbfl.py                # Ochiai suspiciousness -> lines / functions / files
+│   │   ├── locate.py              # fuse retrieval + SBFL + name heuristic (weighted RRF)
+│   │   └── __main__.py            # python -m assembly_line.localize
+│   ├── report/evidence_report.py  # audit artefacts
+│   └── mcp/                       # { tool, input } adapters for IDE / agent integrations
+├── tests/                         # engine test suite (100 tests)
+├── demo_project/                  # buggy banking + inventory demo with tests
+├── tools/
+│   ├── auto_fix_project.py        # run pytest, detect failing files, fix each one
+│   ├── benchmark.py               # mutation benchmark for localisation (+ pipeline pass rate)
+│   ├── lm_proxy_http_client.py    # stdin JSON -> VS Code LM bridge -> stdout patch
+│   ├── package_vsix.py            # build the bridge extension .vsix (stdlib only)
+│   └── copilot-lm-bridge-extension/
 ├── configs/policy.yaml
-├── outputs/                     # generated artefacts (git-ignored)
-└── requirements.txt
+└── outputs/                       # generated artefacts (git-ignored)
 ```
-
----
-
-## Demo Use Case
-
-**Bug:** `PaymentService.transfer()` checks `sender_balance < amount` but ignores the fee, so a transfer can incorrectly succeed when balance covers the amount but not `amount + fee`.
-
-**Expected pipeline behaviour:**
-
-```
-[1/7] Preparing sandbox
-[2/7] Scanning related files        → found account_store.py, fee_calculator.py
-[3/7] Building optimized context    → raw=96 tokens, saving=1%
-[4/7] Generating patch
-[5/7] Running tests → FAILED        (targeted banking test still fails)
-[6/7] Self-healing attempt 1/2
-[5/7] Running tests → PASSED
-[7/7] Generating evidence report
-
-Final decision: READY_FOR_HUMAN_REVIEW
-```
-
-**Mock LLM behaviour (intentional for demo):**
-- Attempt 1 → AI checks `sender_balance < amount or sender_balance < fee`, which still misses the combined constraint
-- Attempt 2 → AI receives error feedback and switches to `sender_balance < amount + fee`
 
 ---
 
 ## Quick Start
 
-### Prerequisites
+Requires Python 3.11+ (git optional — used for exact patch application).
 
-- Python 3.11+
-- Windows (PowerShell) or macOS/Linux
-
-### Setup
-
-```powershell
-# Clone / open the project, then:
+```bash
 python -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+source .venv/bin/activate            # Windows: .venv\Scripts\Activate.ps1
+pip install -e .                     # or: pip install -r requirements.txt
 ```
 
-If the checked-in `.venv` was created on another machine, run with `python` or recreate the virtual environment locally.
+### Run the demos
 
-### Run the demo
-
-```powershell
-$env:PYTHONPATH = "src"
-python -m assembly_line.main `
-  --project demo_project `
-  --file "app/banking/payment_service.py" `
+```bash
+# Banking: transfer ignores the fee when checking the balance
+assembly-line --project demo_project \
+  --file app/banking/payment_service.py \
   --task "Fix payment transfer when balance cannot cover amount plus fee"
+
+# Inventory: three bugs across three files (multi-file patch)
+assembly-line --project demo_project \
+  --file app/inventory/order_service.py \
+  --task "Fix inventory reservation, release and commit bugs"
 ```
 
-Or use **Ctrl+Shift+B** in VS Code (task pre-configured).
+Without installing, use `PYTHONPATH=src python -m assembly_line.main ...`
+(PowerShell: `$env:PYTHONPATH="src"`). In VS Code, **Ctrl+Shift+B** runs the banking demo.
 
-### Run in single-flow external-patch mode
+Expected output (banking):
 
-Use this mode when the extension already generated a patch file and you want the Python engine to run all gates in one consistent flow:
+```
+[1/7] Preparing sandbox
+       Baseline tests on unpatched code: FAILED
+[2/7] Scanning related files
+       Found 2 related file(s): ['account_store.py', 'fee_calculator.py']
+[3/7] Building optimized context
+[4/7] Generating patch
+[5/7] Running tests -> Result: TESTS_FAILED (FAILED tests/test_payment_service.py::... AssertionError: assert 'success' == 'declined')
+[6/7] Self-healing attempt 1/2
+[5/7] Running tests -> Result: PASSED
+       Coverage of changed lines: PASS: 1/1 changed executable line(s) executed by tests (100%)
+       Regression (tests): no new failures, 1 fixed, 4 still failing (pre-existing)
+[7/7] Generating evidence report
 
-```powershell
-$env:PYTHONPATH = "src"
-$env:USE_DOCKER = "0"
-python -m assembly_line.main `
-  --project demo_project `
-  --file "app/inventory/order_service.py" `
-  --task "Validate external patch flow" `
-  --llm-mode external-patch `
-  --patch-file outputs/patch.diff `
-  --output outputs
+Final decision: READY_FOR_HUMAN_REVIEW
 ```
 
-### LLM backend options
+Mock behaviour (intentional): attempt 1 checks `amount` and `fee` separately (still wrong);
+attempt 2 receives the failing assertion and switches to `amount + fee`. For any file the mock
+has no canned answer for, it returns an empty patch, which the Patch Gate rejects.
 
-The Python CLI now supports three LLM backends:
+### Let the engine find the file (no `--file`)
 
-| Backend | How to enable | Notes |
-|------|----------|-------|
-| Mock | default | Deterministic demo behaviour, no credentials needed |
-| Copilot API | `GITHUB_TOKEN=...` or `LLM_BACKEND=copilot_api` | Uses `https://api.githubcopilot.com/chat/completions` |
-| Local proxy command | `LLM_PROXY_COMMAND="..."` or `LLM_BACKEND=proxy_command` | Best fit when Copilot access is available only through a local proxy/bridge |
+```bash
+assembly-line --project demo_project \
+  --task "Reserved stock stays stuck and release can make it negative"
+# [0/7] Locating target file (BM25 + vector search + SBFL)
+#        1. app/inventory/inventory_store.py ...
 
-Why the proxy command exists:
-- VS Code Language Model API / Copilot proxy lives inside the VS Code extension host, not inside this Python CLI process.
-- Because of that boundary, the Python app cannot call the VS Code LM API directly.
-- The supported integration point is a local bridge command that reads JSON from stdin and returns patch text on stdout.
-
-Expected proxy command contract:
-- stdin: JSON containing `task`, `target_file`, `related_files`, `attempt`, `error_feedback`, `context`, and `prompt`
-- stdout: either raw unified diff text or JSON with one of `patch`, `patch_text`, `output`
-
-If the proxy command is missing or fails, the pipeline falls back to the deterministic mock backend.
-
-### VS Code Language Model bridge
-
-This repository includes a real bridge implementation for VS Code Language Model API:
-- Extension project: `tools/copilot-lm-bridge-extension/package.json`
-- Bridge server code: `tools/copilot-lm-bridge-extension/extension.js`
-- Python command client: `tools/lm_proxy_http_client.py`
-
-Bridge flow:
-1. VS Code extension starts a localhost server (default `http://127.0.0.1:8765`).
-2. `proxy_client.py` invokes a command from `LLM_PROXY_COMMAND`.
-3. That command (`python tools/lm_proxy_http_client.py`) forwards stdin JSON to `/patch`.
-4. Extension calls `vscode.lm.selectChatModels()` and `sendRequest()`.
-5. Returned patch text flows back to the pipeline.
-
-Set up the bridge:
-1. Open `tools/copilot-lm-bridge-extension` in VS Code.
-2. Press `F5` to run an Extension Development Host.
-3. Ensure Copilot is installed/sign-in in that host.
-4. Run command palette action `Copilot LM Bridge: Request Copilot Consent` once.
-
-Run the pipeline with bridge backend:
-
-```powershell
-$env:PYTHONPATH = "src"
-$env:LLM_BACKEND = "proxy_command"
-$env:LLM_PROXY_COMMAND = "python tools/lm_proxy_http_client.py"
-python -m assembly_line.main `
-  --project demo_project `
-  --file "app/banking/payment_service.py" `
-  --task "Fix payment transfer when balance cannot cover amount plus fee"
+# Localisation only:
+python -m assembly_line.localize --project demo_project \
+  --query "Fix payment transfer when balance cannot cover amount plus fee"
 ```
 
-Optional bridge environment variables:
-- `LM_BRIDGE_URL` (default `http://127.0.0.1:8765/patch`)
-- `LM_BRIDGE_TIMEOUT` (default `90` seconds)
+### Run the engine tests
 
-### Auto-Detect mode (Option B)
-
-The VS Code extension now supports a fully automatic command:
-
-- `Copilot LM Bridge: Auto-Detect and Fix Issues`
-
-Flow:
-1. Run pytest on the project.
-2. Parse failures (`FAILED ...`) and collection errors (`ERROR ...`, `SyntaxError`).
-3. Map failing tests to likely source files.
-4. Run the standard 7-step pipeline per detected file.
-5. Write summary to `outputs/auto_fix_summary.json`.
-
-Recommended workspace settings:
-
-```json
-{
-  "copilotLmBridge.assemblyLineRoot": "C:/OJT/ai-code-assembly-line",
-  "copilotLmBridge.projectRoot": ".",
-  "copilotLmBridge.port": 8766,
-  "copilotLmBridge.host": "127.0.0.1",
-  "copilotLmBridge.pythonCommand": "C:/Users/TuanPDT/AppData/Local/Programs/Python/Python311/python.exe",
-  "copilotLmBridge.proxyClientPath": "tools/lm_proxy_http_client.py",
-  "copilotLmBridge.autoStart": true,
-  "copilotLmBridge.setPythonPath": true,
-  "copilotLmBridge.outputDir": "outputs"
-}
+```bash
+pytest            # runs tests/ only; demo_project/tests are intentionally failing
 ```
-
-Notes:
-- `proxyClientPath` supports relative path, absolute path, and `file:///...` URI values.
-- Windows cp1252 terminals are supported by ASCII-only summary markers (`[OK]`, `[REVIEW]`, `[NEEDS_DEV]`).
-- If bridge is unavailable, proxy backend falls back to deterministic mock backend.
-
-### Extension single-flow behavior
-
-`Copilot LM Bridge: Run Pipeline Fix For Active File` now follows a strict one-way flow:
-
-1. Run Precheck Gate in extension (workspace, python, bridge health, active file scope).
-2. If precheck fails: stop immediately and write `outputs/run_log.json` + `outputs/evidence_report.md` with stage `PRECHECK`.
-3. If precheck passes: extension calls Copilot via bridge to generate unified diff.
-4. Save patch to `.tmp/copilot_patch.diff`.
-5. Invoke Python engine in `external-patch` mode.
-6. Read `outputs/run_log.json` and show token saving percent in output.
-7. Only when decision is `READY_FOR_HUMAN_REVIEW`, ask user consent before source apply.
-
-### Output artefacts
-
-After a successful run, three files are written to `outputs/`:
-
-| File | Contents |
-|------|----------|
-| `patch.diff` | The unified diff applied to the target file |
-| `evidence_report.md` | Human-readable summary: token stats, attempts, test output |
-| `run_log.json` | Machine-readable audit log |
 
 ---
 
 ## CLI Reference
 
 ```
-usage: python -m assembly_line.main [-h] --project PROJECT --file FILE --task TASK [--llm-mode {auto,external-patch}] [--patch-file PATCH_FILE] [--output OUTPUT] [--apply-source]
-
-  --project   Path to the target project root
-  --file      Relative path to the file to fix (from project root)
-  --task      Natural-language description of the fix task
-  --llm-mode  Patch source mode: auto or external-patch
-  --patch-file Unified diff file path when llm-mode=external-patch
-  --output    Directory for evidence artefacts (default: outputs)
-  --apply-source Apply validated patch back to source files
+assembly-line --project PROJECT --file FILE --task TASK
+              [--llm-mode {auto,external-patch}] [--patch-file PATCH_FILE]
+              [--tests TEST [TEST ...]] [--output OUTPUT] [--apply-source]
 ```
+
+| Option | Meaning |
+|---|---|
+| `--project` | Target project root |
+| `--file` | File to fix, relative to the project root |
+| `--task` | Natural-language description of the fix |
+| `--llm-mode` | `auto` (generate with configured backend) or `external-patch` (validate a given diff, 1 attempt) |
+| `--patch-file` | Unified diff used with `external-patch` |
+| `--tests` | Override pytest targets (default: mapped from the file, or `tests/test_<stem>.py`, or `tests`) |
+| `--output` | Evidence directory (default `outputs`) |
+| `--apply-source` | Apply the validated patch to the real source after all gates pass |
+
+Exit codes: `0` all gates passed · `1` needs developer review · `2` invalid input (missing project/file/patch).
+
+### Environment variables
+
+| Variable | Effect |
+|---|---|
+| `LLM_BACKEND` | `mock`, `proxy_command` or `copilot_api` (default: auto-detect) |
+| `LLM_PROXY_COMMAND` | Command for the proxy backend, e.g. `python tools/lm_proxy_http_client.py` |
+| `ALLOW_MOCK_FALLBACK` | `0` to fail instead of falling back to the mock when the proxy fails |
+| `GITHUB_TOKEN`, `COPILOT_MODEL` | Copilot API token / model (default `gpt-4o`) |
+| `ANTHROPIC_API_KEY` | Selects the Claude backend when no proxy / Copilot backend is configured |
+| `CLAUDE_MODEL`, `CLAUDE_EFFORT`, `CLAUDE_FALLBACKS` | Claude model (default `claude-opus-5-5`), effort (default `high`), `0` disables server-side refusal fallback |
+| `NUM_CANDIDATES`, `PARALLEL_WORKERS` | Patches per attempt (default 1) and concurrency (default 4) |
+| `REPRODUCTION_MODE` | `off`, `warn` (default), `generate`, `require` |
+| `COVERAGE_GATE`, `REGRESSION` | `0` disables the Coverage / Regression Gate |
+| `AIC_CACHE`, `AIC_CACHE_DIR` | `0` disables the analysis cache; cache location (default `~/.cache/assembly_line`) |
+| `USE_DOCKER`, `SANDBOX_STRICT` | Run tests in Docker (`--network none`); strict = no local fallback |
+| `DOCKER_IMAGE` | Image for the Docker sandbox (default `python:3.11-slim`). It has no network, so it must already contain pytest and the project's dependencies |
+| `POLICY_FILE` | Policy path (default `./configs/policy.yaml`, then the engine's own) |
+| `MAX_ATTEMPTS`, `GRAPH_MAX_DEPTH`, `TEST_TIMEOUT_SECONDS` | Override policy values |
+| `PASS_LABEL`, `FAIL_LABEL` | Override decision labels |
+| `CONTEXT_SLICING` | `0` sends whole files instead of symbol slices |
+| `CONTEXT_FULL_TARGET_MAX_LINES` | Targets longer than this are focus-sliced (default 300) |
+| `CONTEXT_INCLUDE_FAILING_TESTS` | `0` keeps failing tests out of the prompt |
+| `EMBEDDING_MODEL` | e.g. `sentence-transformers/all-MiniLM-L6-v2` (needs `pip install sentence-transformers`); default is the dependency-free hashing embedder |
 
 ---
 
-## Development
+## LLM Backends
 
-```powershell
-# Run tests directly
-python -m pytest demo_project/tests -v
+| Backend | How to enable | Notes |
+|---|---|---|
+| Mock | default | Deterministic, no credentials |
+| Copilot API | `GITHUB_TOKEN=...` or `LLM_BACKEND=copilot_api` | `https://api.githubcopilot.com/chat/completions` |
+| Local proxy | `LLM_PROXY_COMMAND="..."` or `LLM_BACKEND=proxy_command` | For Copilot via the VS Code Language Model API |
+| Claude | `ANTHROPIC_API_KEY=...` or `LLM_BACKEND=claude_api` (`pip install -e ".[claude]"`) | Streaming Messages API, prompt caching of the context across self-healing attempts, server-side refusal fallback; also generates reproduction tests |
 
-# Debug in VS Code — press F5 (launch.json pre-configured)
+The VS Code LM API lives inside the extension host, so the Python CLI reaches it through a
+local bridge command. Contract:
+
+- **stdin**: JSON with `task`, `target_file`, `related_files`, `attempt`, `error_feedback`, `context`, `prompt`
+- **stdout**: raw unified diff, or JSON with one of `patch`, `patch_text`, `output` (markdown fences are fine)
+
+### VS Code Language Model bridge
+
+1. Open `tools/copilot-lm-bridge-extension` and press **F5** (or build/install the VSIX via the
+   *Build/Install Copilot LM Bridge VSIX* tasks).
+2. Sign in to Copilot in that VS Code window and run **Copilot LM Bridge: Request Copilot Consent** once.
+3. Run the pipeline with the bridge:
+
+```bash
+export LLM_BACKEND=proxy_command
+export LLM_PROXY_COMMAND="python tools/lm_proxy_http_client.py"
+assembly-line --project demo_project --file app/banking/payment_service.py \
+  --task "Fix payment transfer when balance cannot cover amount plus fee"
 ```
 
-### Key conventions
+Optional: `LM_BRIDGE_URL` (default `http://127.0.0.1:8765/patch`), `LM_BRIDGE_TIMEOUT` (default 90s).
 
-- `PYTHONPATH=src` is required for all imports
-- Sandbox isolation: `shutil.copytree` → temp dir, cleaned up after run
-- Token estimate: `len(text) // 4`
-- Comment pruning keeps lines matching `TODO|FIXME|NOTE|IMPORTANT|CHÚ Ý`
-- `MAX_ATTEMPTS = 3` in `orchestrator.py`
-- Test execution is scoped to the active demo slice: banking runs `tests/test_payment_service.py`, inventory runs `tests/test_inventory_order_flow.py`
+Extension commands:
+
+- **Run Pipeline Fix For Active File** — precheck → Copilot generates a diff → engine validates it
+  in `external-patch` mode → if `READY_FOR_HUMAN_REVIEW`, show the diff and ask before applying.
+- **Auto-Detect and Fix Issues** — run pytest, map failures to source files, run the pipeline per file,
+  write `outputs/auto_fix_summary.json`.
+
+### Auto-detect from the command line
+
+```bash
+python tools/auto_fix_project.py --project path/to/project --output outputs --no-apply-source
+```
+
+Note: without `--no-apply-source`, passing patches are promoted to source automatically.
 
 ---
 
-## Architecture Decision: Why a Mock LLM?
+## Context & Localisation
 
-The mock client makes the demo **100% reproducible** — no API keys, no rate limits, no flaky responses. The deterministic two-attempt behaviour cleanly illustrates the self-healing loop without network dependency, which is critical for a live hackathon pitch.
+### Context Gate (what the model sees)
 
-Swapping in a real LLM (OpenAI, Azure OpenAI, Gemini) requires only replacing `mock_client.generate_patch()`.
+| Role | Source | What is sent |
+|---|---|---|
+| target | the file being fixed | full file (focus-sliced if > `full_target_max_lines`; focus = traceback lines + symbols the failing tests use) |
+| dependency | forward imports (`graph.max_depth`) | only used functions/classes; inside a used class, full bodies only for called methods, other methods as signature + docstring |
+| caller | reverse imports (who imports the target) | only functions/methods that reference the target's symbols |
+| failing test | parsed from the baseline run | only the failing test functions, marked **READ-ONLY** (the Patch Gate still forbids editing tests) |
+
+Slices are copied verbatim, so context lines quoted in the model's diff still match the file.
+Per-file roles, modes and kept symbols are recorded in `run_log.json → context_details`.
+
+Tests to run are selected from the reverse import graph (test files that transitively import the
+target), falling back to `tests/test_<stem>.py` or `tests/`.
+
+### Fault localisation
+
+| Signal | How | Strength / weakness |
+|---|---|---|
+| retrieval | AST chunks → BM25 (identifier-aware tokenizer, light stemming) + vector similarity, fused by RRF | works from a bug description; depends on wording |
+| sbfl | per-test line coverage via a pytest plugin → Ochiai `ef / sqrt(F·(ef+ep))` → functions → files | uses real execution; on small suites it ties or over-ranks helpers |
+| name | `test_payment_service.py` ↔ `payment_service.py`, plus the test's imports | precise when naming conventions hold (weight 1.5) |
+
+The signals are combined with weighted, tie-aware Reciprocal Rank Fusion. On the banking demo, SBFL
+alone ranks `fee_calculator.py` first (only the failing input reaches `round(fee, 2)`); fusion
+correctly picks `payment_service.py`. `tools/auto_fix_project.py` uses the same fusion per failing
+test group (`--no-localize` to disable).
+
+The default embedder hashes word and character-trigram features: no dependencies, tolerant of
+identifier variants, but lexical rather than semantic. Set `EMBEDDING_MODEL` to use a real
+sentence-embedding model.
+
+MCP: `codegraph_mcp` exposes `find_callers`, `search_code` and `localize_fault`.
+
+## Gates After the Patch
+
+| Gate | Fails when | Notes |
+|---|---|---|
+| Static | a changed file no longer compiles, or ruff/mypy report a finding the original file did not have | ruff/mypy are used only if installed; findings compared without line numbers |
+| Test | a selected test (or the reproduction test) fails | each candidate in its own fresh sandbox |
+| Coverage | `mode: enforce` and the tests executed less than `min_changed_line_coverage` of the executable added lines | `warn` by default; `N/A` for deletions / comment-only patches; `SKIPPED` in Docker |
+| Regression | a test in `regression.targets` that passed before the patch now fails | baseline run once per pipeline, lazily; skipped when identical to the selected tests |
+
+When a gate fails, the model receives the reason, the detailed pytest failure and its own previous patch.
+
+## Benchmark
+
+```bash
+python tools/benchmark.py --project demo_project --prepare-demo --tune
+```
+
+Builds a bug-free copy of the demo, injects one mutation at a time (comparison / arithmetic / boolean swap,
+integer ±1, `not` removal), keeps the mutants the tests catch and localises each from the failing tests and
+their messages. Reports top-1/3/5 and MRR per signal and for the fusion; `--tune` grid-searches the fusion
+weights (on the same mutants, so an upper bound); `--pipeline` also measures the end-to-end pass rate with the
+configured backend. Surviving mutants are listed as test-suite gaps.
+
+On the demo (22 mutants, 9 caught), the fusion reaches top-1 78% / top-3 100% where the best single signal
+reaches top-1 67%. The demo is small, so treat these numbers as a smoke test, not a claim.
+
+## GitHub Issue Automation
+
+`.github/workflows/assembly-line-issue.yml`: label an issue `ai-fix` and the pipeline runs with the Claude
+backend (`REPRODUCTION_MODE=generate`). If every gate passes, a pull request is opened with the evidence report
+as its description; either way the result is commented on the issue. Needs the `ANTHROPIC_API_KEY` secret and
+permission for Actions to create pull requests. Merging stays manual.
+
+## Output Artefacts
+
+| File | Contents |
+|---|---|
+| `patch.diff` | The final patch, exactly as validated |
+| `evidence_report.md` | Gates table, context/token stats, per-attempt history with the feedback sent to the model, final test output, patch |
+| `run_log.json` | Machine-readable log: `decision`, `attempts`, `token_stats`, `changed_files`, plus `run_id`, `llm_backend`, `gates`, `baseline`, `attempt_history`, `trace` (timed steps), `patch_sha256`, `failure_reason`, `duration_seconds`, `callers`, `failing_tests`, `context_details`, `test_selection`, `localization`, `reproduction`, `coverage`, `regression`, `regression_targets`, `num_candidates` (per-attempt `status`, `llm_feedback`, `candidates`, `static`) |
+
+---
+
+## Policy (`configs/policy.yaml`)
+
+```yaml
+pipeline: { max_attempts: 3 }
+graph:    { max_depth: 2 }
+sandbox:  { test_timeout_seconds: 120, docker_test_timeout_seconds: 180, strict_mode: false }
+context:
+  symbol_slicing: true
+  full_target_max_lines: 300
+  include_failing_tests: true
+  forbidden_files: ["**/.env", "**/*.pem", "**/*.key", "**/secrets/*", "configs/*"]
+patch:
+  allowed_target_files: ["app/*.py", "src/*.py", "lib/*.py"]   # '*' also matches '/'
+  forbidden_files: ["tests/*", "configs/*", "**/conftest.py", "**/.env", "**/*.pem", ...]
+pipeline:     { num_candidates: 1, parallel_workers: 4 }
+reproduction: { mode: warn }                       # off | warn | generate | require
+patch:        { max_files: 10, max_changed_lines: 200 }
+static:       { ruff: true, ruff_select: "E9,F63,F7,F82", mypy: false }
+coverage:     { enabled: true, min_changed_line_coverage: 1.0, mode: warn }   # or enforce
+regression:   { enabled: true, targets: ["tests"] }
+decisions: { pass_label: READY_FOR_HUMAN_REVIEW, fail_label: NEED_DEVELOPER_REVIEW }
+```
+
+`context.forbidden_files` lists files never sent to the model; `patch.forbidden_files` lists files
+never modified. Tests are in the second list only, so they can be read but not patched. Adjust `allowed_target_files`
+when pointing the engine at a project with a different layout.
+
+---
+
+## Why a Mock LLM?
+
+The mock makes the demo 100% reproducible — no API keys, rate limits or flaky responses — while
+still exercising the real Patch Gate and applier, because it returns genuine unified diffs.
+Swapping in a real model only means selecting another backend in `llm/factory.py`.

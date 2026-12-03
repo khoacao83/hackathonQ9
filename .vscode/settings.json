@@ -1,5 +1,10 @@
 {
-  "copilotLmBridge.assemblyLineRoot": "e:/ai-code-assembly-line (2) 2/ai-code-assembly-line",
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
+  "python.testing.pytestEnabled": true,
+  "python.testing.pytestArgs": ["tests"],
+  "python.analysis.extraPaths": ["src"],
+  "copilotLmBridge.assemblyLineRoot": "",
+  "copilotLmBridge.projectRoot": "demo_project",
   "copilotLmBridge.proxyClientPath": "tools/lm_proxy_http_client.py",
-  "copilotLmBridge.pythonCommand": "e:/ai-code-assembly-line (2) 2/ai-code-assembly-line/.venv/Scripts/python.exe"
+  "copilotLmBridge.pythonCommand": ".venv/bin/python"
 }

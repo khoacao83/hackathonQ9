@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 
+from assembly_line.llm.factory import extract_unified_diff
 from assembly_line.llm.mock_client import _build_prompt
 from assembly_line.llm.mock_client import generate_patch as _mock_generate_patch
 
@@ -53,10 +54,13 @@ def _extract_patch(stdout: str) -> str:
         for key in ("patch", "patch_text", "output"):
             value = payload.get(key)
             if isinstance(value, str) and value.strip():
-                return value.strip()
+                return extract_unified_diff(value)
         raise ValueError("proxy command JSON did not include patch text")
 
-    return cleaned
+    patch = extract_unified_diff(cleaned)
+    if not patch:
+        raise ValueError("proxy command output did not contain a unified diff")
+    return patch
 
 
 def generate_patch(
@@ -66,6 +70,8 @@ def generate_patch(
     error_feedback: str = "",
     target_file: str = "",
     related_files: list[str] | None = None,
+    previous_patch: str = "",
+    **_: object,
 ) -> str:
     """
     Generate a patch by calling a trusted local proxy command.
@@ -102,6 +108,7 @@ def generate_patch(
         optimized_context=context,
         error_summary=error_feedback,
         objective=objective,
+        previous_patch=previous_patch,
     )
     request_payload = {
         "task": task,
@@ -109,6 +116,7 @@ def generate_patch(
         "related_files": related_files or [],
         "attempt": attempt,
         "error_feedback": error_feedback,
+        "previous_patch": previous_patch,
         "context": context,
         "prompt": prompt,
     }

@@ -23,6 +23,9 @@ def run_pipeline(
     target_file: str,
     task: str,
     output_dir: str = "outputs",
+    llm_mode: str = "auto",
+    patch_file: str = "",
+    test_targets: list[str] | None = None,
 ) -> dict:
     try:
         result = _run_pipeline(
@@ -30,6 +33,9 @@ def run_pipeline(
             target_file=target_file,
             task=task,
             output_dir=output_dir,
+            llm_mode=llm_mode,
+            patch_file=patch_file,
+            test_targets=test_targets,
         )
         return {"ok": True, **result}
     except Exception as exc:  # noqa: BLE001
@@ -43,6 +49,9 @@ def call(tool: str, input: dict) -> dict:
             target_file=i["target_file"],
             task=i["task"],
             output_dir=i.get("output_dir", "outputs"),
+            llm_mode=i.get("llm_mode", "auto"),
+            patch_file=i.get("patch_file", ""),
+            test_targets=i.get("test_targets"),
         ),
     }
     if tool not in dispatch:

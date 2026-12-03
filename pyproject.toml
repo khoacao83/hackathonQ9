@@ -1,11 +1,26 @@
 [build-system]
-requires = ["setuptools>=42"]
+requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "assembly-line"
-version = "0.1.0"
+version = "0.2.0"
+description = "AI Code Assembly Line: validate AI-generated patches through Context, Patch, Test and Evidence gates."
+readme = "README.md"
 requires-python = ">=3.11"
+dependencies = ["pytest>=8", "pyyaml>=6"]
+
+[project.optional-dependencies]
+claude = ["anthropic>=1.0"]
+lint = ["ruff", "mypy"]
+
+[project.scripts]
+assembly-line = "assembly_line.main:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+# Engine tests only. demo_project/tests contain intentionally failing demo cases.
+testpaths = ["tests"]
+pythonpath = ["src"]

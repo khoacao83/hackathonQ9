@@ -1,5 +1,5 @@
-pytest==8.2.2
-pyyaml==6.0.2
+pytest>=8.2.2
+pyyaml>=6.0.2
 # auto-detect mode uses only stdlib (argparse, re, subprocess, pathlib)
 # bridge extension packaging also uses stdlib only (zipfile/xml/json)
 # optional: real Copilot Enterprise API (uses stdlib urllib, no extra package needed)

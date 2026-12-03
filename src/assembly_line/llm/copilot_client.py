@@ -10,11 +10,12 @@ import os
 import urllib.error
 import urllib.request
 
+from assembly_line.llm.factory import extract_unified_diff
 from assembly_line.llm.mock_client import _build_prompt
 from assembly_line.llm.mock_client import generate_patch as _mock_generate_patch
 
 COPILOT_API_URL = "https://api.githubcopilot.com/chat/completions"
-COPILOT_MODEL = "gpt-4o"
+COPILOT_MODEL = os.environ.get("COPILOT_MODEL", "gpt-4o")
 
 
 def _call_copilot_api(prompt: str, token: str) -> str:
@@ -49,6 +50,8 @@ def generate_patch(
     error_feedback: str = "",
     target_file: str = "",
     related_files: list[str] | None = None,
+    previous_patch: str = "",
+    **_: object,
 ) -> str:
     """
     Generate a patch using the real GitHub Copilot Enterprise API.
@@ -80,12 +83,13 @@ def generate_patch(
         optimized_context=context,
         error_summary=error_feedback,
         objective=objective,
+        previous_patch=previous_patch,
     )
 
     try:
         print(f"       [copilot_client] Calling Copilot API (attempt {attempt}) …")
-        patch = _call_copilot_api(prompt, token)
-        return patch
+        raw = _call_copilot_api(prompt, token)
+        return extract_unified_diff(raw)
     except urllib.error.HTTPError as exc:
         print(f"       [copilot_client] HTTP {exc.code} from API — falling back to mock")
         return _mock_generate_patch(

@@ -5,7 +5,7 @@ Maps MCP tool calls to local filesystem operations.
 Tools: read_file, write_file, list_files, copy_project_to_sandbox
 
 Interface:
-    {"tool": "read_file",  "input": {"path": "app/services/report_service.py"}}
+    {"tool": "read_file",  "input": {"path": "app/banking/payment_service.py"}}
     {"tool": "write_file", "input": {"path": "...", "content": "..."}}
     {"tool": "list_files", "input": {"directory": "app/"}}
     {"tool": "copy_project_to_sandbox", "input": {"project_root": "demo_project"}}

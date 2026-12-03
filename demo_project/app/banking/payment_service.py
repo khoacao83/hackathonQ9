@@ -16,7 +16,7 @@ class PaymentService:
         fee = calculate_transfer_fee(amount)
         sender_balance = self.store.get_balance(from_account)
 
-        if sender_balance < amount + fee:
+        if sender_balance < amount:
             return {
                 "status": "declined",
                 "reason": "Insufficient funds",

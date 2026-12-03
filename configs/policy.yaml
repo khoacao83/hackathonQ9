@@ -4,6 +4,17 @@
 pipeline:
   max_attempts: 3          # Maximum self-healing retries before escalation
   sandbox_isolation: true  # Always patch in temp sandbox, never touch source
+  num_candidates: 1        # Patches generated per attempt (env NUM_CANDIDATES); smallest passing wins
+  parallel_workers: 4      # Candidates generated / evaluated concurrently
+
+reproduction:
+  # What to do when the selected tests already PASS on unpatched code
+  # (they do not demonstrate the bug, so passing them proves nothing):
+  #   off      ignore
+  #   warn     continue, mark the Reproduction Gate WARN (default)
+  #   generate ask the LLM for a reproduction test (Claude backend); WARN if none
+  #   require  like generate, but stop with NEED_DEVELOPER_REVIEW if not reproduced
+  mode: warn
 
 graph:
   max_depth: 2             # Multi-hop depth for import graph scan
@@ -15,6 +26,16 @@ sandbox:
 
 context:
   token_estimate_method: "len_div_4"   # estimated_tokens = len(text) // 4
+  symbol_slicing: true                 # send only the symbols the target uses (env CONTEXT_SLICING=0 disables)
+  full_target_max_lines: 300           # larger targets are focus-sliced
+  include_failing_tests: true          # failing test functions are sent READ-ONLY
+  forbidden_files:                     # never sent to the model (tests are readable, not patchable)
+    - "**/.env"
+    - "**/.env.*"
+    - "**/*.pem"
+    - "**/*.key"
+    - "**/secrets/*"
+    - "configs/*"
   keep_comment_patterns:               # Comments to preserve during pruning
     - "TODO"
     - "FIXME"
@@ -23,12 +44,36 @@ context:
     - "CHÚ Ý"
 
 patch:
-  allowed_target_files:    # Only these paths may be patched
-    - "app/banking/*.py"
-    - "app/inventory/*.py"
+  allowed_target_files:    # Only these paths may be patched (glob, '*' also matches '/')
+    - "app/*.py"
+    - "src/*.py"
+    - "lib/*.py"
   forbidden_files:         # Never modify these
-    - "tests/**"
-    - "configs/**"
+    - "tests/*"
+    - "**/tests/*"
+    - "configs/*"
+    - "conftest.py"
+    - "**/conftest.py"
+    - "**/.env"
+    - "**/*.pem"
+    - "**/*.key"
+    - "**/secrets/*"
+  max_files: 10            # Reject patches touching more files than this (0 = no limit)
+  max_changed_lines: 200   # Reject patches adding+removing more lines than this (0 = no limit)
+
+static:                    # Static Gate, run on patched files before any test
+  ruff: true               # if ruff is installed; only NEW findings fail the gate
+  ruff_select: "E9,F63,F7,F82"   # syntax errors and undefined names
+  mypy: false              # slower; enable for typed code bases
+
+coverage:                  # Coverage Gate: were the changed lines executed by the tests?
+  enabled: true
+  min_changed_line_coverage: 1.0
+  mode: warn               # warn = report only, enforce = reject and self-heal
+
+regression:                # Regression Gate: broader suite before vs after the patch
+  enabled: true
+  targets: ["tests"]       # skipped when identical to the selected test targets
 
 decisions:
   pass_label: "READY_FOR_HUMAN_REVIEW"

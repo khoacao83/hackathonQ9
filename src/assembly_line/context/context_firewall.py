@@ -1,6 +1,7 @@
-import fnmatch
 from pathlib import Path
 from typing import Any
+
+from assembly_line.patch.patch_validator import glob_match, is_unsafe_path
 
 _DEFAULT_DENY_GLOBS = [
     "**/.env",
@@ -8,6 +9,7 @@ _DEFAULT_DENY_GLOBS = [
     "**/*.pem",
     "**/*.key",
     "**/secrets/**",
+    "**/.git/**",
 ]
 
 
@@ -18,12 +20,26 @@ def _normalize_rel(path_value: str, project_root: str) -> str:
             p = p.resolve().relative_to(Path(project_root).resolve())
         except Exception:  # noqa: BLE001
             return ""
-    return str(p).replace('\\', '/').lstrip('./')
+    rel = p.as_posix()
+    while rel.startswith("./"):
+        rel = rel[2:]
+    return "" if is_unsafe_path(rel) else rel
 
 
 def _get_deny_globs(policy: dict[str, Any]) -> list[str]:
-    patch_cfg = policy.get("patch", {}) if isinstance(policy, dict) else {}
-    forbidden = patch_cfg.get("forbidden_files", []) if isinstance(patch_cfg, dict) else []
+    """
+    Files that must never be sent to the model.
+
+    `context.forbidden_files` is used when present (tests may be READ but not
+    patched). Older policies without it fall back to `patch.forbidden_files`.
+    """
+    policy = policy if isinstance(policy, dict) else {}
+    context_cfg = policy.get("context", {})
+    if isinstance(context_cfg, dict) and "forbidden_files" in context_cfg:
+        forbidden = context_cfg.get("forbidden_files") or []
+    else:
+        patch_cfg = policy.get("patch", {})
+        forbidden = patch_cfg.get("forbidden_files", []) if isinstance(patch_cfg, dict) else []
     globs: list[str] = []
     for item in forbidden:
         if isinstance(item, str) and item.strip():
@@ -33,11 +49,7 @@ def _get_deny_globs(policy: dict[str, Any]) -> list[str]:
 
 
 def _is_denied(rel_path: str, deny_globs: list[str]) -> bool:
-    for pat in deny_globs:
-        # Support both direct fnmatch and recursive-style '**/' patterns.
-        if fnmatch.fnmatch(rel_path, pat) or fnmatch.fnmatch('/' + rel_path, '*/' + pat.lstrip('/')):
-            return True
-    return False
+    return any(glob_match(rel_path, pat) for pat in deny_globs)
 
 
 def filter_related_files(

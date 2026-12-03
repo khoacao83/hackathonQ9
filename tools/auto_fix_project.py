@@ -32,6 +32,11 @@ PROJECT_ROOT = SCRIPT_DIR.parent
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from assembly_line.orchestrator import run_pipeline
+from assembly_line.graph.project_graph import ProjectGraph
+from assembly_line.localize.locate import locate
+from assembly_line.localize.sbfl import collect_spectra, ochiai
+from assembly_line.retrieval.chunker import chunk_project
+from assembly_line.retrieval.search import HybridSearcher
 
 
 def _normalize_bridge_health_url(raw_url: str) -> str:
@@ -76,7 +81,7 @@ def run_pytest(project_root: str) -> Tuple[bool, str]:
     """
     try:
         result = subprocess.run(
-            ["python", "-m", "pytest", "tests", "-v", "--tb=short"],
+            [sys.executable, "-m", "pytest", "tests", "-v", "--tb=short"],
             cwd=project_root,
             capture_output=True,
             text=True,
@@ -347,6 +352,59 @@ def parse_failing_tests(
     return failing_by_file, {k: sorted(v) for k, v in tests_by_file.items()}
 
 
+def refine_targets_with_localization(
+    project_root: str,
+    failing_by_file: Dict[str, List[str]],
+    tests_by_file: Dict[str, List[str]],
+    pytest_output: str,
+) -> Tuple[Dict[str, List[str]], Dict[str, List[str]], Dict[str, dict]]:
+    """
+    Re-rank the file to fix for each failing-test group by fusing (RRF):
+      * SBFL (Ochiai) restricted to that group's failing tests,
+      * hybrid BM25 + vector retrieval over the error text,
+      * the test-name / import heuristic.
+    Groups that resolve to the same file are merged.
+    """
+    graph = ProjectGraph(project_root)
+    searcher = HybridSearcher(chunk_project(project_root))
+    try:
+        spectra = collect_spectra(project_root)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[Auto-Detect] SBFL unavailable ({exc}); using retrieval + name heuristics")
+        spectra = None
+
+    failing_ids = set(re.findall(r"^(?:FAILED|ERROR)\s+(\S+::\S+)", pytest_output, flags=re.M))
+    new_failing: Dict[str, List[str]] = {}
+    new_tests: Dict[str, Set[str]] = {}
+    evidence: Dict[str, dict] = {}
+
+    for primary, errors in failing_by_file.items():
+        tests = [t for t in tests_by_file.get(primary, []) if t.endswith(".py")]
+        subset = {nid for nid in failing_ids if nid.split("::")[0] in tests}
+        sbfl = ochiai(spectra, project_root, subset or None) if spectra else None
+        test_names = " ".join(nid.split("::", 1)[1].replace("_", " ") for nid in subset)
+        loc = locate(
+            project_root,
+            query=" ".join(errors) + " " + test_names,
+            use_sbfl=False,
+            sbfl_result=sbfl,
+            failing_test_files=tests,
+            graph=graph,
+            searcher=searcher,
+        )
+        chosen = loc.top or primary
+        if chosen != primary:
+            print(f"[Auto-Detect] Localization: {primary} -> {chosen}")
+        new_failing.setdefault(chosen, [])
+        for err in errors:
+            if err not in new_failing[chosen]:
+                new_failing[chosen].append(err)
+        new_tests.setdefault(chosen, set()).update(tests)
+        evidence[chosen] = loc.to_dict(limit=3)
+
+    return new_failing, {k: sorted(v) for k, v in new_tests.items()}, evidence
+
+
 def generate_task_description(errors: List[str]) -> str:
     """
     Generate a task description from test errors.
@@ -423,6 +481,11 @@ def main():
         help="Maximum number of failing files to fix (default: 5)",
     )
     parser.add_argument(
+        "--no-localize",
+        action="store_true",
+        help="Disable SBFL + retrieval re-ranking of the file to fix (name heuristic only).",
+    )
+    parser.add_argument(
         "--no-apply-source",
         action="store_true",
         help="Do not promote passing patches to source files; keep changes in reports/artifacts for human review.",
@@ -461,11 +524,17 @@ def main():
     print(f"[Auto-Detect] Has FAILURES section: {'FAILURES' in pytest_output}")
     
     # Debug: save full output to file
-    with open(os.path.join(output_dir, "pytest_output.txt"), "w") as f:
+    with open(os.path.join(output_dir, "pytest_output.txt"), "w", encoding="utf-8") as f:
         f.write(pytest_output)
     print(f"[Auto-Detect] Full pytest output saved to {output_dir}/pytest_output.txt")
     
     failing_files, tests_by_file = parse_failing_tests(pytest_output, project_root)
+    localization: Dict[str, dict] = {}
+    if failing_files and not args.no_localize:
+        print("[Auto-Detect] Localizing faults (SBFL + BM25/vector retrieval + name heuristic)...")
+        failing_files, tests_by_file, localization = refine_targets_with_localization(
+            project_root, failing_files, tests_by_file, pytest_output
+        )
     
     if not failing_files:
         print("[Auto-Detect] Could not parse failing tests from output:")
@@ -510,6 +579,7 @@ def main():
                 "attempts": attempts,
                 "tokens": token_stats,
                 "applied_to_source": bool(result_dict.get("applied_to_source")),
+                "localization": localization.get(target_file),
             }
             result.update(persist_run_artifacts(output_dir, target_file, idx))
             results.append(result)
@@ -549,7 +619,7 @@ def main():
     
     # Save summary
     summary_file = os.path.join(output_dir, "auto_fix_summary.json")
-    with open(summary_file, "w") as f:
+    with open(summary_file, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
     
     print(f"\nFull report: {summary_file}")

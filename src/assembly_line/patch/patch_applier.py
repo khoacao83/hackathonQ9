@@ -1,10 +1,16 @@
 """
-Applies the mock LLM patch to the sandbox copy of the target file(s).
+Apply a unified diff to a project directory (sandbox or, after approval, source).
 
-Dispatches by target domain (banking / inventory). Rather than parsing
-unified diff, we directly write the known fixed content so the demo
-works reliably cross-platform.
+Strategy:
+  1. `git apply` (atomic, exact) with repository discovery disabled, so it
+     behaves like a strict GNU patch even when the target lives inside a repo.
+  2. Pure-Python fallback when git is missing or rejects the diff. The
+     fallback tolerates small line-number drift common in model output and
+     only writes files after every hunk of every file has been applied.
+
+Returns the list of changed files as project-relative POSIX paths.
 """
+import os
 import re
 import shutil
 import subprocess
@@ -12,243 +18,16 @@ import tempfile
 from pathlib import Path
 
 
-# ── Inventory fixed content ────────────────────────────────────────────────
-
-_INVENTORY_STORE_FIXED = '''\
-class InventoryStore:
-    def __init__(self):
-        self.products = {}
-
-    def add_product(self, product_id: str, quantity: int):
-        self.products[product_id] = {
-            "stock": quantity,
-            "reserved": 0,
-        }
-
-    def get_stock(self, product_id: str) -> int:
-        return self.products[product_id]["stock"]
-
-    def get_reserved(self, product_id: str) -> int:
-        return self.products[product_id]["reserved"]
-
-    def get_available(self, product_id: str) -> int:
-        product = self.products[product_id]
-        return product["stock"] - product["reserved"]
-
-    def increase_reserved(self, product_id: str, quantity: int):
-        self.products[product_id]["reserved"] += quantity
-
-    def decrease_reserved(self, product_id: str, quantity: int):
-        self.products[product_id]["reserved"] -= quantity
-
-    def decrease_stock(self, product_id: str, quantity: int):
-        self.products[product_id]["stock"] -= quantity
-'''
-
-_RESERVATION_SERVICE_FIXED = '''\
-class ReservationService:
-    def __init__(self, inventory_store):
-        self.inventory_store = inventory_store
-
-    def reserve(self, product_id: str, quantity: int):
-        available = self.inventory_store.get_available(product_id)
-
-        if available < quantity:
-            return {
-                "status": "failed",
-                "reason": "Insufficient inventory",
-            }
-
-        self.inventory_store.increase_reserved(product_id, quantity)
-
-        return {
-            "status": "reserved",
-            "product_id": product_id,
-            "quantity": quantity,
-        }
-
-    def release(self, product_id: str, quantity: int):
-        current = self.inventory_store.get_reserved(product_id)
-        actual = min(quantity, current)
-        if actual > 0:
-            self.inventory_store.decrease_reserved(product_id, actual)
-
-        return {
-            "status": "released",
-            "product_id": product_id,
-            "quantity": actual,
-        }
-
-    def commit(self, product_id: str, quantity: int):
-        self.inventory_store.decrease_stock(product_id, quantity)
-        self.inventory_store.decrease_reserved(product_id, quantity)
-
-        return {
-            "status": "committed",
-            "product_id": product_id,
-            "quantity": quantity,
-        }
-'''
-
-_ORDER_SERVICE_FIXED = '''\
-class OrderService:
-    def __init__(self, reservation_service, payment_gateway):
-        self.reservation_service = reservation_service
-        self.payment_gateway = payment_gateway
-
-    def place_order(self, customer_id: str, product_id: str, quantity: int, unit_price: int):
-        reservation = self.reservation_service.reserve(product_id, quantity)
-
-        if reservation["status"] != "reserved":
-            return {
-                "status": "declined",
-                "reason": reservation["reason"],
-            }
-
-        payment = self.payment_gateway.charge(
-            customer_id=customer_id,
-            amount=quantity * unit_price,
-        )
-
-        if payment["status"] != "paid":
-            self.reservation_service.release(product_id, quantity)
-            return {
-                "status": "declined",
-                "reason": "Payment failed",
-            }
-
-        commit = self.reservation_service.commit(product_id, quantity)
-
-        return {
-            "status": "confirmed",
-            "reservation": reservation,
-            "payment": payment,
-            "commit": commit,
-        }
-'''
-
-
-def _apply_inventory_partial(project_root: str) -> list[str]:
-    """Attempt 1: only fix inventory_store (still missing reservation/order fixes)."""
-    base = Path(project_root) / "app" / "inventory"
-    store = base / "inventory_store.py"
-    store.write_text(_INVENTORY_STORE_FIXED, encoding="utf-8")
-    return [str(store)]
-
-
-def _apply_inventory_full(project_root: str) -> list[str]:
-    """Attempt 2+: fix all 3 inventory files."""
-    base = Path(project_root) / "app" / "inventory"
-    files = [
-        (base / "inventory_store.py", _INVENTORY_STORE_FIXED),
-        (base / "reservation_service.py", _RESERVATION_SERVICE_FIXED),
-        (base / "order_service.py", _ORDER_SERVICE_FIXED),
-    ]
-    changed = []
-    for path, content in files:
-        path.write_text(content, encoding="utf-8")
-        changed.append(str(path))
-    return changed
-
-# Attempt 1 — buggy fix: checks amount and fee separately, still fails
-# when balance == amount (e.g. 100.0 balance, 100.0 transfer + 1.0 fee)
-_FIXED_V1 = '''\
-from app.banking.account_store import AccountStore
-from app.banking.fee_calculator import calculate_transfer_fee
-
-
-class PaymentService:
-    def __init__(self, store: AccountStore):
-        self.store = store
-
-    def transfer(self, from_account: str, to_account: str, amount: float) -> dict:
-        if from_account == to_account:
-            return {
-                "status": "declined",
-                "reason": "Cannot transfer to the same account",
-            }
-
-        fee = calculate_transfer_fee(amount)
-        sender_balance = self.store.get_balance(from_account)
-
-        if sender_balance < amount or sender_balance < fee:
-            return {
-                "status": "declined",
-                "reason": "Insufficient funds",
-            }
-
-        self.store.debit(from_account, amount + fee)
-        self.store.credit(to_account, amount)
-
-        return {
-            "status": "success",
-            "amount": amount,
-            "fee": fee,
-            "total_debited": amount + fee,
-        }
-'''
-
-# Attempt 2+ — correct fix: checks balance covers full amount + fee
-_FIXED_V2 = '''\
-from app.banking.account_store import AccountStore
-from app.banking.fee_calculator import calculate_transfer_fee
-
-
-class PaymentService:
-    def __init__(self, store: AccountStore):
-        self.store = store
-
-    def transfer(self, from_account: str, to_account: str, amount: float) -> dict:
-        if from_account == to_account:
-            return {
-                "status": "declined",
-                "reason": "Cannot transfer to the same account",
-            }
-
-        fee = calculate_transfer_fee(amount)
-        sender_balance = self.store.get_balance(from_account)
-
-        if sender_balance < amount + fee:
-            return {
-                "status": "declined",
-                "reason": "Insufficient funds",
-            }
-
-        self.store.debit(from_account, amount + fee)
-        self.store.credit(to_account, amount)
-
-        return {
-            "status": "success",
-            "amount": amount,
-            "fee": fee,
-            "total_debited": amount + fee,
-        }
-'''
-
-
-def apply_demo_patch(
+def apply_patch(
     project_root: str,
     patch_text: str,
     allowed_files: list[str] | None = None,
 ) -> list[str]:
-    """
-    Apply a demo patch to the sandbox.
-
-    Dispatches to the correct domain handler based on patch content,
-    writes the fixed file(s), and returns a list of changed file paths.
-    """
-    if "inventory" in patch_text:
-        if "inventory_all" in patch_text:
-            return _apply_inventory_full(project_root)
-        else:
-            return _apply_inventory_partial(project_root)
-
-    target = Path(project_root) / "app" / "banking" / "payment_service.py"
-    # Keep deterministic banking behavior for the demo project only.
-    if target.exists() and ("amount + fee" in patch_text or "sender_balance < amount" in patch_text):
-        new_content = _FIXED_V2 if "amount + fee" in patch_text else _FIXED_V1
-        target.write_text(new_content, encoding="utf-8")
-        return [str(target)]
+    """Apply `patch_text` inside `project_root`; raise RuntimeError on failure."""
+    if not patch_text or not patch_text.strip():
+        raise RuntimeError("Patch is empty")
+    if not patch_text.endswith("\n"):
+        patch_text += "\n"
 
     allowed_set = {
         _normalize_rel_path(p).replace("\\", "/")
@@ -256,46 +35,66 @@ def apply_demo_patch(
         if p and p.strip()
     }
 
-    changed_paths = []
+    changed_paths: list[str] = []
     for line in patch_text.splitlines():
         if line.startswith("+++ "):
-            candidate = _normalize_rel_path(line[len("+++ "):].strip()).replace("\\", "/")
+            candidate = _normalize_rel_path(line[4:].split("\t")[0].strip()).replace("\\", "/")
             if candidate and candidate != "/dev/null":
                 changed_paths.append(candidate)
+    changed_paths = list(dict.fromkeys(changed_paths))
 
-    # Generic path: apply unified diff directly in sandbox for non-demo projects.
-    fallback_error = None
-    if _git_available():
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".diff", delete=False) as tmp:
-            tmp.write(patch_text)
-            tmp_path = tmp.name
+    if allowed_set:
+        outside = [p for p in changed_paths if p not in allowed_set]
+        if outside:
+            raise RuntimeError(f"Patch touches files outside allowed scope: {outside}")
 
+    git_error = _try_git_apply(project_root, patch_text)
+    if git_error is not None:
         try:
-            result = subprocess.run(
-                ["git", "apply", "--whitespace=nowarn", "--recount", "-p1", tmp_path],
-                cwd=project_root,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        finally:
-            Path(tmp_path).unlink(missing_ok=True)
+            _apply_unified_diff_python(project_root, patch_text, allowed_set)
+        except RuntimeError as exc:
+            raise RuntimeError(f"{exc} (git apply: {git_error})") from exc
 
-        if result.returncode != 0:
-            fallback_error = (result.stderr or result.stdout or "unknown error").strip()
-    else:
-        fallback_error = "git executable not found"
+    return changed_paths
 
-    if fallback_error:
-        _apply_unified_diff_python(project_root, patch_text, allowed_set)
 
-    if changed_paths:
-        if allowed_set:
-            changed_paths = [p for p in changed_paths if p in allowed_set]
-        return [str(Path(project_root) / rel) for rel in dict.fromkeys(changed_paths)]
+# Backwards-compatible name used by older callers.
+apply_demo_patch = apply_patch
 
-    # Fallback when diff has no standard +++ headers.
-    return []
+
+def _try_git_apply(project_root: str, patch_text: str) -> str | None:
+    """Return None on success, otherwise an error string."""
+    if not _git_available():
+        return "git executable not found"
+
+    root = Path(project_root).resolve()
+    env = dict(os.environ)
+    # Prevent git from discovering an enclosing repository: inside a repo,
+    # `git apply` resolves paths relative to the repo top-level instead of cwd.
+    env["GIT_CEILING_DIRECTORIES"] = str(root.parent)
+    env.pop("GIT_DIR", None)
+    env.pop("GIT_WORK_TREE", None)
+
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".diff", delete=False) as tmp:
+        tmp.write(patch_text)
+        tmp_path = tmp.name
+    try:
+        result = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", "--recount", "-p1", tmp_path],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+    except OSError as exc:
+        return str(exc)
+    finally:
+        Path(tmp_path).unlink(missing_ok=True)
+
+    if result.returncode != 0:
+        return (result.stderr or result.stdout or "unknown error").strip()
+    return None
 
 
 def _git_available() -> bool:
@@ -450,8 +249,8 @@ def _apply_unified_diff_python(project_root: str, patch_text: str, allowed_set: 
     if not parsed:
         raise RuntimeError("Failed to apply unified diff: unsupported or empty diff format")
 
-    applied_any = False
     missing_targets: list[str] = []
+    pending: dict[Path, list[str]] = {}
 
     normalized_allowed = {p.replace("\\", "/") for p in (allowed_set or set())}
 
@@ -460,16 +259,22 @@ def _apply_unified_diff_python(project_root: str, patch_text: str, allowed_set: 
         if normalized_allowed and rel_norm not in normalized_allowed:
             continue
         file_path = Path(project_root) / rel_path
-        if not file_path.exists():
+        if file_path not in pending and not file_path.exists():
             missing_targets.append(rel_path)
             continue
 
-        original = file_path.read_text(encoding="utf-8").splitlines(keepends=True)
-        updated = _apply_hunks_to_lines(original, hunks)
-        file_path.write_text("".join(updated), encoding="utf-8")
-        applied_any = True
+        original = pending.get(file_path)
+        if original is None:
+            original = file_path.read_text(encoding="utf-8").splitlines(keepends=True)
+            if original and not original[-1].endswith("\n"):
+                original[-1] += "\n"
+        pending[file_path] = _apply_hunks_to_lines(original, hunks)
 
-    if not applied_any:
+    # Write only after every file applied cleanly (all-or-nothing).
+    for file_path, updated in pending.items():
+        file_path.write_text("".join(updated), encoding="utf-8")
+
+    if not pending:
         if missing_targets:
             raise RuntimeError(
                 f"Failed to apply unified diff: target file not found: {missing_targets[0]}"

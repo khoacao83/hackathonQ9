@@ -41,21 +41,41 @@
         "panel": "shared",
         "clear": true
       },
-      "problemMatcher": []
+      "problemMatcher": [],
+      "linux": {
+        "command": "code",
+        "args": [
+          "--install-extension",
+          "${workspaceFolder}/dist/copilot-lm-bridge-extension.vsix",
+          "--force"
+        ]
+      },
+      "osx": {
+        "command": "code",
+        "args": [
+          "--install-extension",
+          "${workspaceFolder}/dist/copilot-lm-bridge-extension.vsix",
+          "--force"
+        ]
+      }
     },
     {
       "label": "Run Demo Pipeline",
       "type": "shell",
       "command": "${command:python.interpreterPath}",
       "args": [
-        "-m", "assembly_line.main",
-        "--project", "demo_project",
-        "--file", "app/banking/payment_service.py",
-        "--task", "Fix payment transfer when balance cannot cover amount plus fee"
+        "-m",
+        "assembly_line.main",
+        "--project",
+        "demo_project",
+        "--file",
+        "app/banking/payment_service.py",
+        "--task",
+        "Fix payment transfer when balance cannot cover amount plus fee"
       ],
       "options": {
         "env": {
-          "PYTHONPATH": "${workspaceFolder}\\src"
+          "PYTHONPATH": "${workspaceFolder}/src"
         },
         "cwd": "${workspaceFolder}"
       },
@@ -71,14 +91,70 @@
       "problemMatcher": []
     },
     {
-      "label": "Run Tests (demo_project)",
+      "label": "Run Inventory Demo Pipeline",
       "type": "shell",
       "command": "${command:python.interpreterPath}",
-      "args": ["-m", "pytest", "demo_project/tests", "-v"],
+      "args": [
+        "-m",
+        "assembly_line.main",
+        "--project",
+        "demo_project",
+        "--file",
+        "app/inventory/order_service.py",
+        "--task",
+        "Fix inventory reservation, release and commit bugs"
+      ],
+      "options": {
+        "env": {
+          "PYTHONPATH": "${workspaceFolder}/src"
+        },
+        "cwd": "${workspaceFolder}"
+      },
+      "group": "build",
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Run Demo Project Tests (expected to fail)",
+      "type": "shell",
+      "command": "${command:python.interpreterPath}",
+      "args": [
+        "-m",
+        "pytest",
+        "demo_project/tests",
+        "-v"
+      ],
       "options": {
         "cwd": "${workspaceFolder}"
       },
-      "group": "test",
+      "group": "none",
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared",
+        "clear": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Run Engine Tests",
+      "type": "shell",
+      "command": "${command:python.interpreterPath}",
+      "args": [
+        "-m",
+        "pytest",
+        "-v"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": {
+        "kind": "test",
+        "isDefault": true
+      },
       "presentation": {
         "reveal": "always",
         "panel": "shared",

@@ -8,7 +8,7 @@ wrapping the actual pipeline modules without adding external dependencies.
 
     result = codegraph_mcp.call("get_related_files", {
         "project_root": "demo_project",
-        "target_file": "app/services/report_service.py",
+        "target_file": "app/banking/payment_service.py",
     })
 """
 from assembly_line.mcp import filesystem_mcp, codegraph_mcp, sandbox_mcp, pipeline_mcp

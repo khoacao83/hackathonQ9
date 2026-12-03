@@ -12,7 +12,7 @@
         "--task", "Fix payment transfer when balance cannot cover amount plus fee"
       ],
       "env": {
-        "PYTHONPATH": "${workspaceFolder}\\src"
+        "PYTHONPATH": "${workspaceFolder}/src"
       },
       "cwd": "${workspaceFolder}",
       "python": "${command:python.interpreterPath}",
@@ -30,7 +30,7 @@
         "--task", "Fix payment transfer when balance cannot cover amount plus fee"
       ],
       "env": {
-        "PYTHONPATH": "${workspaceFolder}\\src",
+        "PYTHONPATH": "${workspaceFolder}/src",
         "LLM_BACKEND": "proxy_command",
         "LLM_PROXY_COMMAND": "python tools/lm_proxy_http_client.py"
       },

@@ -5,13 +5,18 @@
 #
 # Usage: set env var USE_DOCKER=1 to activate.
 
+from __future__ import annotations
+
+import os
+import shlex
 import subprocess
 from pathlib import Path
-import os
 
 from assembly_line.sandbox.test_runner import run_pytest as _local_run_pytest
 from assembly_line.sandbox.test_runner import extract_short_error  # re-export
 
+# The container has no network, so the image must already provide pytest and the
+# project's dependencies. Override with e.g. DOCKER_IMAGE=my-registry/py311-pytest.
 DOCKER_IMAGE = "python:3.11-slim"
 
 
@@ -31,7 +36,7 @@ def is_docker_available() -> bool:
 def run_pytest_docker(
     project_root: str,
     test_targets: list[str] | None = None,
-    image: str = DOCKER_IMAGE,
+    image: str | None = None,
     timeout_seconds: int | None = None,
 ) -> dict:
     """
@@ -43,21 +48,27 @@ def run_pytest_docker(
     Returns the same dict shape as test_runner.run_pytest():
         {"passed": bool, "output": str, "returncode": int}
     """
+    image = image or os.environ.get("DOCKER_IMAGE", "").strip() or DOCKER_IMAGE
     host_path = str(Path(project_root).resolve())
     selected_targets = test_targets or ["tests"]
-    pytest_targets = " ".join(selected_targets)
+    pytest_targets = " ".join(shlex.quote(t) for t in selected_targets)
     timeout = timeout_seconds or int(os.environ.get("DOCKER_TEST_TIMEOUT_SECONDS", os.environ.get("TEST_TIMEOUT_SECONDS", "120")))
+    # Installing is best effort: with --network none it only succeeds when the
+    # image already satisfies the requirements, and must not block the test run.
     docker_cmd = (
         "if [ -f requirements.txt ]; then "
-        "pip install -q --disable-pip-version-check -r requirements.txt; "
-        "else pip install -q --disable-pip-version-check pytest; fi "
-        f"&& pytest {pytest_targets} -v --tb=short"
+        "pip install -q --disable-pip-version-check --no-index -r requirements.txt >/dev/null 2>&1; fi; "
+        "python -c 'import pytest' 2>/dev/null "
+        "|| { echo \"[docker] pytest is not installed in image $AIC_IMAGE; set DOCKER_IMAGE to an image with pytest\"; exit 3; }; "
+        f"python -m pytest {pytest_targets} -v --tb=short -p no:cacheprovider"
     )
     cmd = [
         "docker", "run", "--rm",
         "--network", "none",          # no outbound network from sandbox
         "-v", f"{host_path}:/workspace",
         "-w", "/workspace",
+        "-e", "PYTHONDONTWRITEBYTECODE=1",
+        "-e", f"AIC_IMAGE={image}",
         image,
         "sh", "-c", docker_cmd,
     ]
@@ -83,10 +94,13 @@ def run_pytest(
     project_root: str,
     test_targets: list[str] | None = None,
     timeout_seconds: int | None = None,
+    trace_out: str | None = None,
 ) -> dict:
     """
     Entry point used by orchestrator.
     Tries Docker first; falls back to local subprocess if Docker is unavailable.
+    Line tracing (`trace_out`) is not available inside the container, so the
+    coverage gate reports SKIPPED in Docker mode.
     """
     strict_mode = os.environ.get("SANDBOX_STRICT", "").strip().lower() in {"1", "true", "yes"}
     if is_docker_available():
@@ -101,4 +115,4 @@ def run_pytest(
         }
 
     print("       [docker_runner] Docker not available — falling back to local runner")
-    return _local_run_pytest(project_root, test_targets, timeout_seconds)
+    return _local_run_pytest(project_root, test_targets, timeout_seconds, trace_out=trace_out)

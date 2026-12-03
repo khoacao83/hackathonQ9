@@ -46,12 +46,12 @@ graph TD
 
 | Layer | Thành phần | File chính | Vai trò |
 | :--- | :--- | :--- | :--- |
-| UI Trigger | VS Code Extension | `vscode-extension/extension.js`, `vscode-extension/package.json` | Nhận task, gọi orchestrator, hiển thị diff cuối, nhận quyết định user |
+| UI Trigger | VS Code Extension | `tools/copilot-lm-bridge-extension/extension.js`, `tools/copilot-lm-bridge-extension/package.json` | Nhận task, gọi orchestrator, hiển thị diff cuối, nhận quyết định user |
 | Pipeline Core | Orchestrator CLI | `src/assembly_line/main.py`, `src/assembly_line/orchestrator.py` | Điều phối tuần tự 4 gate + self-heal |
 | Context Gate | Scanner + Firewall + Builder | `src/assembly_line/graph/import_scanner.py`, `src/assembly_line/context/context_firewall.py`, `src/assembly_line/context/context_builder.py` | Thu thập context liên quan, lọc file nhạy cảm, prune nội dung |
-| LLM Layer | Client Factory | `src/assembly_line/llm/factory.py`, `src/assembly_line/llm/client.py`, `src/assembly_line/llm/mock_client.py`, `src/assembly_line/llm/external_patch_client.py` | Sinh patch vòng đầu và các vòng self-heal |
+| LLM Layer | Client Factory | `src/assembly_line/llm/factory.py`, `src/assembly_line/llm/mock_client.py`, `src/assembly_line/llm/copilot_client.py`, `src/assembly_line/llm/proxy_client.py` (external patch: `--llm-mode external-patch`) | Sinh patch vòng đầu và các vòng self-heal |
 | Patch Gate | Validator + Applier | `src/assembly_line/patch/patch_validator.py`, `src/assembly_line/patch/patch_applier.py` | Xác thực patch hợp lệ/chính sách và áp patch vào sandbox |
-| Test Gate | Sandbox Runner | `src/assembly_line/sandbox/test_runner.py` | Chạy pytest, hỗ trợ Docker, trích xuất lỗi phản hồi |
+| Test Gate | Sandbox Runner | `src/assembly_line/sandbox/test_runner.py`, `src/assembly_line/sandbox/docker_runner.py` | Chạy pytest, hỗ trợ Docker, trích xuất lỗi phản hồi |
 | Evidence Gate | Reporter | `src/assembly_line/report/evidence_report.py` | Xuất chứng cứ kiểm duyệt và quyết định cuối |
 | Policy | Security/Runtime Policy | `configs/policy.yaml` | Cấu hình deny pattern, timeout, retry, docker, final decision |
 
@@ -73,7 +73,8 @@ Context Gate -> Patch Gate -> Test Gate -> Evidence Gate
    - Chặn patch vào `.env`, `secrets/*`, `*.pem`, `*.key`, path traversal.
 
 3. **Test Gate + Self-Heal**:
-   - Áp patch vào sandbox và chạy pytest.
+   - Chạy baseline test trên code gốc (chứng minh test tái hiện được bug).
+   - Mỗi attempt áp patch vào một sandbox **mới** copy từ source gốc, rồi chạy pytest.
    - Nếu fail thì tóm tắt lỗi và gửi lại LLM để sửa, tối đa $N$ lượt.
 
 4. **Evidence Gate**:
