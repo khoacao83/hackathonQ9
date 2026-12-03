@@ -8,6 +8,14 @@ Every patch proposed by an AI model must pass a chain of gates before it earns a
 Context → Reproduction → Patch → Static → Test → Coverage → Regression → Evidence
 ```
 
+**At a glance:** 102 engine tests pass in 15.6 s · the banking and inventory demos self-heal to
+`READY_FOR_HUMAN_REVIEW` in 2 attempts (~0.7 s per run) · symbol slicing sends 11% fewer context tokens
+across 7 targets (up to 18.8% per file). Details in [Results](#results).
+
+![Test results: engine suite 102 passed; demo pipelines reach READY_FOR_HUMAN_REVIEW in 2 attempts](docs/images/test-results.svg)
+
+![Context tokens before and after slicing, and pipeline run time per target](docs/images/token-savings.svg)
+
 ---
 
 ## The Problem
@@ -72,6 +80,33 @@ AI coding assistants generate code fast — but teams can't blindly merge AI pat
   local VS Code Language Model bridge.
 
 ---
+
+## Results
+
+Measured on 2026-12-03 on Linux, Python 3.14, with the deterministic mock LLM (charts at the
+[top of this page](#ai-code-assembly-line)).
+
+| Target | Raw context | Sent after slicing | Saved | Pipeline time | Decision |
+|---|---:|---:|---:|---:|---|
+| `demo_project` banking/payment_service | 851 | 691 | 18.8% | 0.72 s | READY_FOR_HUMAN_REVIEW (attempt 2) |
+| `demo_project` inventory/order_service | 1,041 | 933 | 10.4% | 0.73 s | READY_FOR_HUMAN_REVIEW (attempt 2) |
+| `demo_concurrency` seat_inventory | 832 | 759 | 8.8% | 1.68 s | NEED_DEVELOPER_REVIEW* |
+| `demo_concurrency` wallet_ledger | 833 | 703 | 15.6% | 3.19 s | NEED_DEVELOPER_REVIEW* |
+| `demo_concurrency` order_queue | 779 | 702 | 9.9% | 1.96 s | NEED_DEVELOPER_REVIEW* |
+| `demo_concurrency` price_cache | 599 | 555 | 7.3% | 0.22 s | NEED_DEVELOPER_REVIEW* |
+| `demo_concurrency` batch_processor | 548 | 539 | 1.6% | 0.37 s | NEED_DEVELOPER_REVIEW* |
+| **Total** | **5,483** | **4,882** | **11.0%** | | |
+
+- **Tokens** are the estimate the Context Gate logs (`len // 4`): the whole target, dependencies, callers and
+  failing tests (raw) versus the symbol-sliced context that is actually sent. The demos are small files, so
+  the saving is modest; it grows with the size of the dependencies and callers that slicing can drop.
+- **Time** is the whole pipeline run: sandbox copy, baseline tests, graph and context, patch, gates and
+  self-healing. With a real model, add the model's response time for each attempt.
+- \* The mock LLM has no canned fix for `demo_concurrency`, so those runs stop after 3 attempts. Run them with a
+  real backend to see whether a model can fix them; the token numbers still show what would be sent.
+
+Reproduce: `LLM_BACKEND=mock assembly-line --project <demo> --file <file> --task "<task>"`, then read
+`token_stats` and `duration_seconds` in `outputs/run_log.json`.
 
 ## Project Structure
 
