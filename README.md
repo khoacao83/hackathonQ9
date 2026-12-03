@@ -99,7 +99,7 @@ AI coding assistants generate code fast — but teams can't blindly merge AI pat
 │   │   ├── copilot_client.py      # Copilot chat completions API
 │   │   └── proxy_client.py        # local proxy-command backend (VS Code LM bridge)
 │   ├── patch/
-│   │   ├── patch_validator.py     # Patch Gate rules
+│   │   ├── patch_validator.py     # Patch Gate rules + normalize_patch (CRLF, trailing whitespace)
 │   │   └── patch_applier.py       # git apply, pure-Python all-or-nothing fallback
 │   ├── sandbox/
 │   │   ├── test_runner.py         # pytest runner + error summary for self-healing
@@ -115,14 +115,15 @@ AI coding assistants generate code fast — but teams can't blindly merge AI pat
 │   │   └── __main__.py            # python -m assembly_line.localize
 │   ├── report/evidence_report.py  # audit artefacts
 │   └── mcp/                       # { tool, input } adapters for IDE / agent integrations
-├── tests/                         # engine test suite (100 tests)
+├── tests/                         # engine test suite (102 tests)
 ├── demo_project/                  # buggy banking + inventory demo with tests
+├── demo_concurrency/              # multithreaded ticketing demo: 10 hard concurrency bugs
 ├── tools/
 │   ├── auto_fix_project.py        # run pytest, detect failing files, fix each one
 │   ├── benchmark.py               # mutation benchmark for localisation (+ pipeline pass rate)
 │   ├── lm_proxy_http_client.py    # stdin JSON -> VS Code LM bridge -> stdout patch
 │   ├── package_vsix.py            # build the bridge extension .vsix (stdlib only)
-│   └── copilot-lm-bridge-extension/
+│   └── copilot-lm-bridge-extension/  # bridge + inline green/red review (inline_review.js)
 ├── configs/policy.yaml
 └── outputs/                       # generated artefacts (git-ignored)
 ```
@@ -192,10 +193,28 @@ python -m assembly_line.localize --project demo_project \
   --query "Fix payment transfer when balance cannot cover amount plus fee"
 ```
 
+### Multithreaded demo (`demo_concurrency/`)
+
+A ticket-booking system with five modules and two concurrency bugs each: check-then-act races,
+lock-ordering and non-reentrant-lock deadlocks, lost updates, `if` instead of `while` around
+`Condition.wait()`, a missing `notify_all()` on close, cache stampedes and stale writes after
+invalidation, out-of-order results and swallowed worker exceptions. The mock LLM has no canned fix
+for them, so use a real backend (Claude, Copilot API or the VS Code bridge).
+
+```bash
+cd demo_concurrency && pytest -q     # 10 failed, 7 passed
+python tools/auto_fix_project.py --project demo_concurrency --output outputs --no-apply-source
+```
+
+The tests are deterministic: simulated I/O latency forces the bad interleavings, and the
+`run_concurrently` fixture in `demo_concurrency/conftest.py` fails a test whose threads are still
+blocked after 1.5 s (deadlock) instead of hanging pytest. The demo lives outside `demo_project/` so
+that the engine tests and the benchmark keep running against a fast, single-threaded project.
+
 ### Run the engine tests
 
 ```bash
-pytest            # runs tests/ only; demo_project/tests are intentionally failing
+pytest            # runs tests/ only; demo_project/ and demo_concurrency/ tests are intentionally failing
 ```
 
 ---
@@ -281,9 +300,26 @@ Optional: `LM_BRIDGE_URL` (default `http://127.0.0.1:8765/patch`), `LM_BRIDGE_TI
 Extension commands:
 
 - **Run Pipeline Fix For Active File** — precheck → Copilot generates a diff → engine validates it
-  in `external-patch` mode → if `READY_FOR_HUMAN_REVIEW`, show the diff and ask before applying.
-- **Auto-Detect and Fix Issues** — run pytest, map failures to source files, run the pipeline per file,
-  write `outputs/auto_fix_summary.json`.
+  in `external-patch` mode → if `READY_FOR_HUMAN_REVIEW`, open the inline review (below).
+- **Auto-Detect and Fix Issues** — run pytest, map failures to source files, run the pipeline per file
+  (always `--no-apply-source`), write `outputs/auto_fix_summary.json`, then let you review each passing
+  patch and, if some failed, browse the failed ones read-only.
+- **Select Copilot Model** — lists the Copilot models your account can use and saves the chosen family
+  in `copilotLmBridge.family`. An unknown family falls back to the first available model, and the
+  sidebar says which one.
+- **AI Assembly Line: Show Failed AI Patches (read-only)** — reopen the failed patches of the last
+  auto-fix run (or of the last single-file run).
+
+**Inline review.** A patch that passed every gate opens in a read-only tab on top of the real file:
+green lines are added, red struck-through lines are removed. **✔ Approve / ✘ Reject** are on each
+change (CodeLens), in the editor title bar, in the status bar and in the sidebar. The source file is only
+written after Approve, through the engine's `--apply-source` path. If the patch cannot be laid over the
+current file, `patch.diff` is opened with an Accept / Reject dialog instead.
+
+**Failed patches (read-only).** A `NEED_DEVELOPER_REVIEW` patch can be shown the same way, with the
+reason it was blocked and only a **✕ Close** button; nothing is ever applied. This view tolerates what the
+engine's fallback applier tolerates (wrong `@@` line counts, context lines the model dropped). A patch the
+engine rejected because it did not apply opens as `patch.diff`.
 
 ### Auto-detect from the command line
 
@@ -341,6 +377,11 @@ MCP: `codegraph_mcp` exposes `find_callers`, `search_code` and `localize_fault`.
 | Regression | a test in `regression.targets` that passed before the patch now fails | baseline run once per pipeline, lazily; skipped when identical to the selected tests |
 
 When a gate fails, the model receives the reason, the detailed pytest failure and its own previous patch.
+
+Every patch, whatever its source (model output, `--patch-file`, MCP), is normalised before the Patch
+Gate: CRLF → LF and trailing whitespace removed. Models often end lines with a markdown hard break
+(`"  "`), which made `git apply` look for a file named `payment_service.py  `. The pure-Python fallback
+applier also ignores trailing whitespace when matching context lines.
 
 ## Benchmark
 

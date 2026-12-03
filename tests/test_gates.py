@@ -110,7 +110,7 @@ def _scripted_backend(monkeypatch, patches_by_attempt, calls=None):
 
 
 def _policy(tmp_path: Path, monkeypatch, **overrides) -> None:
-    policy = yaml.safe_load((REPO_ROOT / "configs" / "policy.yaml").read_text())
+    policy = yaml.safe_load((REPO_ROOT / "configs" / "policy.yaml").read_text(encoding="utf-8"))
     for dotted, value in overrides.items():
         section, key = dotted.split("__")
         policy.setdefault(section, {})[key] = value
