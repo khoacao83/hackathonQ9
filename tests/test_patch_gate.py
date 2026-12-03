@@ -5,7 +5,7 @@ import pytest
 from assembly_line.llm.factory import extract_unified_diff
 from assembly_line.llm.mock_client import _BANKING_PATCH_2, _INVENTORY_PATCH_2
 from assembly_line.patch.patch_applier import apply_patch
-from assembly_line.patch.patch_validator import extract_patch_targets, validate_patch
+from assembly_line.patch.patch_validator import extract_patch_targets, normalize_patch, validate_patch
 
 POLICY = {
     "patch": {
@@ -88,6 +88,23 @@ def test_extract_diff_from_markdown_fence():
 def test_extract_diff_strips_leading_prose():
     raw = "Sure.\n" + _BANKING_PATCH_2
     assert extract_unified_diff(raw).startswith("--- a/app/banking/payment_service.py")
+
+
+def test_normalize_patch_strips_trailing_whitespace_and_crlf():
+    # Models sometimes end every line with a markdown hard-break ("  ").
+    raw = "\r\n".join(line + "  " for line in _BANKING_PATCH_2.splitlines())
+    assert normalize_patch(raw).splitlines() == [
+        line.rstrip() or " " for line in _BANKING_PATCH_2.splitlines()
+    ]
+
+
+def test_apply_tolerates_trailing_whitespace_on_context_lines(demo_copy: Path):
+    noisy = "".join(
+        line + ("  \n" if line.startswith(" ") else "\n") for line in _BANKING_PATCH_2.splitlines()
+    )
+    changed = apply_patch(str(demo_copy), noisy, ["app/banking/payment_service.py"])
+    assert changed == ["app/banking/payment_service.py"]
+    assert "amount + fee" in (demo_copy / "app/banking/payment_service.py").read_text()
 
 
 def test_extract_diff_returns_empty_without_headers():

@@ -4,7 +4,7 @@
   "python.testing.pytestArgs": ["tests"],
   "python.analysis.extraPaths": ["src"],
   "copilotLmBridge.assemblyLineRoot": "",
-  "copilotLmBridge.projectRoot": "demo_project",
+  "copilotLmBridge.projectRoot": "demo_concurrency",
   "copilotLmBridge.proxyClientPath": "tools/lm_proxy_http_client.py",
   "copilotLmBridge.pythonCommand": ".venv/bin/python"
 }

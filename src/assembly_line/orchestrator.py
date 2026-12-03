@@ -35,6 +35,7 @@ from assembly_line.graph.project_graph import ProjectGraph
 from assembly_line.gates.coverage_gate import coverage_settings
 from assembly_line.llm.factory import select_backend, select_test_generator
 from assembly_line.patch.patch_applier import apply_patch
+from assembly_line.patch.patch_validator import normalize_patch
 from assembly_line.report.evidence_report import write_report
 from assembly_line.sandbox.test_runner import build_feedback, parse_failing_tests  # noqa: F401 (re-export)
 from assembly_line.sandbox.workspace import prepare_sandbox
@@ -521,7 +522,7 @@ def run_pipeline(
             # Identical proposals are evaluated once.
             unique: dict[str, Candidate] = {}
             for i, text in enumerate(patches):
-                cand = Candidate(index=i, patch=text)
+                cand = Candidate(index=i, patch=normalize_patch(text))
                 unique.setdefault(cand.sha, cand)
             cands = list(unique.values())
             if len(cands) == 1:

@@ -47,14 +47,87 @@
         "title": "Copilot LM Bridge: Request Copilot Consent"
       },
       {
+        "command": "copilotLmBridge.selectModel",
+        "title": "Copilot LM Bridge: Select Copilot Model"
+      },
+      {
         "command": "copilotLmBridge.runPipelineFix",
         "title": "Copilot LM Bridge: Run Pipeline Fix For Active File"
       },
       {
         "command": "copilotLmBridge.autoDetectFix",
         "title": "Copilot LM Bridge: Auto-Detect and Fix Issues"
+      },
+      {
+        "command": "assemblyLine.review.approve",
+        "title": "Approve AI Patch",
+        "category": "AI Assembly Line",
+        "icon": "$(check)",
+        "enablement": "assemblyLine.reviewing"
+      },
+      {
+        "command": "assemblyLine.review.reject",
+        "title": "Reject AI Patch",
+        "category": "AI Assembly Line",
+        "icon": "$(close)",
+        "enablement": "assemblyLine.reviewing"
+      },
+      {
+        "command": "assemblyLine.review.show",
+        "title": "Show AI Patch Under Review",
+        "category": "AI Assembly Line",
+        "enablement": "assemblyLine.reviewing || assemblyLine.viewingFailed"
+      },
+      {
+        "command": "assemblyLine.review.close",
+        "title": "Close Failed AI Patch View",
+        "category": "AI Assembly Line",
+        "icon": "$(close)",
+        "enablement": "assemblyLine.viewingFailed"
+      },
+      {
+        "command": "assemblyLine.review.showFailed",
+        "title": "Show Failed AI Patches (read-only)",
+        "category": "AI Assembly Line"
       }
     ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "assemblyLine.review.approve",
+          "when": "resourceScheme == aiclreview && assemblyLine.reviewing",
+          "group": "navigation@1"
+        },
+        {
+          "command": "assemblyLine.review.reject",
+          "when": "resourceScheme == aiclreview && assemblyLine.reviewing",
+          "group": "navigation@2"
+        },
+        {
+          "command": "assemblyLine.review.close",
+          "when": "resourceScheme == aiclreview && assemblyLine.viewingFailed",
+          "group": "navigation@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "assemblyLine.review.approve",
+          "when": "assemblyLine.reviewing"
+        },
+        {
+          "command": "assemblyLine.review.reject",
+          "when": "assemblyLine.reviewing"
+        },
+        {
+          "command": "assemblyLine.review.show",
+          "when": "assemblyLine.reviewing || assemblyLine.viewingFailed"
+        },
+        {
+          "command": "assemblyLine.review.close",
+          "when": "assemblyLine.viewingFailed"
+        }
+      ]
+    },
     "configuration": {
       "title": "Copilot LM Bridge",
       "properties": {
@@ -71,7 +144,7 @@
         "copilotLmBridge.family": {
           "type": "string",
           "default": "gpt-4o",
-          "description": "Preferred Copilot model family."
+          "description": "Copilot model family used to generate patches. Pick one with \"Copilot LM Bridge: Select Copilot Model\"; an unknown family falls back to the first available model."
         },
         "copilotLmBridge.autoStart": {
           "type": "boolean",

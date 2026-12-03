@@ -160,7 +160,9 @@ def _parse_unified_diff(patch_text: str) -> list[tuple[str, list[tuple[int, int,
 
 def _apply_hunks_to_lines(file_lines: list[str], hunks: list[tuple[int, int, int, int, list[str]]]) -> list[str]:
     def _line_eq(actual: str, expected: str) -> bool:
-        return actual.rstrip("\r\n") == expected.rstrip("\r\n")
+        # Models routinely add or drop trailing whitespace; this only affects
+        # matching, matched lines are copied from the file as-is.
+        return actual.rstrip() == expected.rstrip()
 
     def _find_anchor(start_index: int, anchor: str) -> int:
         # Search near expected position to tolerate small line-number drift.

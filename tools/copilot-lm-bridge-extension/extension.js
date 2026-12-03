@@ -3,6 +3,7 @@ const http = require('http');
 const path = require('path');
 const fs = require('fs');
 const childProcess = require('child_process');
+const inlineReview = require('./inline_review');
 
 let server;
 let globalSidebarProvider = undefined;
@@ -16,6 +17,54 @@ function readJsonSafe(filePath) {
   } catch (_) {
     return undefined;
   }
+}
+
+function errorMessage(err) {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isNonEmptyFile(filePath) {
+  try {
+    const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+    return Boolean(stat && stat.isFile() && stat.size > 0);
+  } catch (_) {
+    return false;
+  }
+}
+
+/** Rows of an auto-fix summary that have a non-empty patch file and match `predicate`. */
+function summaryItemsWithPatch(summary, predicate) {
+  const results = summary && Array.isArray(summary.results) ? summary.results : [];
+  return results.filter(item => item
+    && typeof item.patch_file === 'string'
+    && predicate(item)
+    && isNonEmptyFile(item.patch_file));
+}
+
+/**
+ * Resolve the configured roots for a command, or show an error and return undefined.
+ * Returns { config, projectRoot, assemblyLineRoot, proxyClientPath, outputDir }.
+ */
+function resolveRunPaths() {
+  const workspaceRoot = getWorkspaceRoot();
+  if (!workspaceRoot) {
+    vscode.window.showErrorMessage('Copilot LM Bridge: open a workspace folder first.');
+    return undefined;
+  }
+  const config = getConfig();
+  const projectRoot = resolveConfigPath(workspaceRoot, config.projectRoot);
+  if (!fs.existsSync(projectRoot)) {
+    vscode.window.showErrorMessage(`Copilot LM Bridge: project root not found: ${projectRoot}`);
+    return undefined;
+  }
+  const assemblyLineRoot = resolveConfigPath(workspaceRoot, config.assemblyLineRoot);
+  return {
+    config,
+    projectRoot,
+    assemblyLineRoot,
+    proxyClientPath: resolveProxyClientPath(assemblyLineRoot, config.proxyClientPath),
+    outputDir: resolveConfigPath(projectRoot, config.outputDir),
+  };
 }
 
 function writePrecheckFailureArtifacts(outputDir, task, targetFile, reason) {
@@ -188,6 +237,213 @@ function spawnPipeline(channel, config, assemblyLineRoot, env, args, onData) {
   });
 }
 
+/**
+ * Human approval of a READY_FOR_HUMAN_REVIEW patch.
+ *
+ * Shows the patch inline on the real code (green = new, red = replaced) with
+ * Approve / Reject buttons; the sidebar buttons resolve the same decision.
+ * Falls back to opening patch.diff + a modal when the patch cannot be shown inline.
+ * Returns { consent: 'Accept' | 'Reject' | undefined, files: string[] }.
+ */
+async function askForPatchApproval({ channel, projectRoot, patchPath, label, savingPct }) {
+  const patchText = readPatchText(channel, 'review', patchPath);
+  let review;
+  try {
+    review = await inlineReview.startInlineReview({ projectRoot, patchText, title: label });
+    channel.appendLine(`[review] inline review opened for: ${review.files.join(', ')}`);
+  } catch (err) {
+    channel.appendLine(`[review] inline review unavailable (${errorMessage(err)}); showing patch.diff`);
+    review = await patchDiffApproval(channel, patchPath, label, savingPct);
+  }
+
+  if (globalSidebarProvider) {
+    globalSidebarProvider.appendLog(`\n[Chờ Duyệt] Bản vá đã qua mọi gate. Xanh = code mới, đỏ = code cũ bị thay. Chọn Approve hoặc Reject.\n`);
+    globalSidebarProvider.showReview(label, savingPct ?? 'n/a', decision => review.decide(decision));
+  }
+  const consent = await review.decision;
+  if (globalSidebarProvider) {
+    globalSidebarProvider.hideReview();
+  }
+  return { consent, files: review.files };
+}
+
+/** Fallback approval with the same shape as an inline review: patch.diff + a modal. */
+async function patchDiffApproval(channel, patchPath, label, savingPct) {
+  await openPatchDiff(channel, 'review', patchPath, { preserveFocus: true });
+  const savingNote = typeof savingPct !== 'undefined' ? ` (Token saving: ${savingPct}%)` : '';
+  let decide;
+  const decision = new Promise(resolve => { decide = resolve; });
+  vscode.window.showInformationMessage(
+    `Validated patch for ${label} is ready. Review patch.diff, then choose Accept or Reject.${savingNote}`,
+    { modal: true },
+    'Accept',
+    'Reject'
+  ).then(decide);
+  return { decision, decide, files: [] };
+}
+
+function readPatchText(channel, tag, patchPath) {
+  try {
+    return fs.readFileSync(patchPath, 'utf8');
+  } catch (err) {
+    channel.appendLine(`[${tag}] could not read patch: ${errorMessage(err)}`);
+    return '';
+  }
+}
+
+async function openPatchDiff(channel, tag, patchPath, { preserveFocus = false } = {}) {
+  try {
+    const patchDoc = await vscode.workspace.openTextDocument(vscode.Uri.file(patchPath));
+    await vscode.window.showTextDocument(patchDoc, { preview: false, preserveFocus });
+    return true;
+  } catch (err) {
+    channel.appendLine(`[${tag}] could not open patch file: ${errorMessage(err)}`);
+    return false;
+  }
+}
+
+/**
+ * Read-only green/red view of a patch that did NOT pass the gates, so the developer
+ * can see what the model proposed and why it was blocked. Nothing is ever applied.
+ * Falls back to opening patch.diff when the patch does not match the current file
+ * (e.g. it was rejected for a context mismatch). Resolves when the view is closed.
+ */
+async function showFailedPatch({ channel, projectRoot, patchPath, label, reason, decision }) {
+  const why = reason || decision || 'unknown reason';
+  const patchText = readPatchText(channel, 'failed-patch', patchPath);
+  if (!patchText.trim()) {
+    vscode.window.showWarningMessage(`No patch was produced for ${label}: ${why}`);
+    return;
+  }
+  if (globalSidebarProvider) {
+    globalSidebarProvider.appendLog(`\n[Xem Bản Vá Lỗi] ${label}: chưa qua gate (${why}). Chỉ xem, không áp dụng.\n`);
+  }
+
+  try {
+    const view = await inlineReview.startInlineReview({
+      projectRoot,
+      patchText,
+      title: label,
+      readOnly: true,
+      reason,
+      decisionLabel: decision,
+    });
+    channel.appendLine(`[failed-patch] read-only view opened for: ${view.files.join(', ')}`);
+    await view.decision;
+    return;
+  } catch (err) {
+    channel.appendLine(`[failed-patch] inline view unavailable (${errorMessage(err)}); showing patch.diff`);
+  }
+
+  if (await openPatchDiff(channel, 'failed-patch', patchPath)) {
+    await vscode.window.showWarningMessage(
+      `AI patch for ${label} could not be shown on the code (it does not match the current file). `
+        + `Opened patch.diff instead. Blocked because: ${why}`,
+      'Close',
+    );
+  }
+}
+
+/** Let the developer browse, read-only, every patch from an auto-fix run that failed the gates. */
+async function reviewFailedBatch({ channel, projectRoot, summary, ask = true }) {
+  const failed = summaryItemsWithPatch(summary, item => item.decision !== 'READY_FOR_HUMAN_REVIEW');
+  if (!failed.length) {
+    if (!ask) {
+      vscode.window.showInformationMessage('No failed AI patches to show for the last auto-fix run.');
+    }
+    return;
+  }
+  channel.appendLine(`[failed-patch] ${failed.length} patch(es) did not pass the gates.`);
+
+  if (ask) {
+    const choice = await vscode.window.showWarningMessage(
+      `${failed.length} AI patch(es) did not pass the gates, so none can be approved. `
+        + 'View what the model proposed (read-only, green/red)?',
+      'View failed patches',
+    );
+    if (choice !== 'View failed patches') {
+      return;
+    }
+  }
+
+  const picks = failed.map(item => {
+    const runLog = item.run_log_file ? readJsonSafe(item.run_log_file) : undefined;
+    const reason = (runLog && runLog.failure_reason) || item.decision;
+    return {
+      label: `$(error) ${item.file || 'unknown file'}`,
+      description: `${item.decision} · ${item.attempts ?? '?'} attempt(s)`,
+      detail: inlineReview.shorten(reason, 200),
+      item,
+      reason,
+    };
+  });
+  picks.push({ label: 'Done', description: 'Stop viewing failed patches', item: undefined });
+
+  for (;;) {
+    const picked = await vscode.window.showQuickPick(picks, {
+      title: 'Failed AI patches (read-only, nothing will be applied)',
+      placeHolder: 'Select a file to see the patch the model proposed',
+      ignoreFocusOut: true,
+    });
+    if (!picked || !picked.item) {
+      return;
+    }
+    await showFailedPatch({
+      channel,
+      projectRoot,
+      patchPath: picked.item.patch_file,
+      label: picked.item.file,
+      reason: picked.reason,
+      decision: picked.item.decision,
+    });
+  }
+}
+
+let failedPatchChannel;
+
+async function showFailedPatchesCommand() {
+  const paths = resolveRunPaths();
+  if (!paths) {
+    return;
+  }
+  const { projectRoot, outputDir } = paths;
+  failedPatchChannel = failedPatchChannel || vscode.window.createOutputChannel('AI Code Assembly Line - Failed Patches');
+  const channel = failedPatchChannel;
+
+  const summary = readJsonSafe(path.join(outputDir, 'auto_fix_summary.json'));
+  if (summary) {
+    await reviewFailedBatch({ channel, projectRoot, summary, ask: false });
+    return;
+  }
+  // No auto-fix run yet: fall back to the last single-file run.
+  const runLog = readJsonSafe(path.join(outputDir, 'run_log.json'));
+  if (!runLog || runLog.decision === 'READY_FOR_HUMAN_REVIEW') {
+    vscode.window.showInformationMessage('No failed AI patches to show.');
+    return;
+  }
+  await showFailedPatch({
+    channel,
+    projectRoot,
+    patchPath: path.join(outputDir, 'patch.diff'),
+    label: runLog.target_file || 'last run',
+    reason: runLog.failure_reason,
+    decision: runLog.decision,
+  });
+}
+
+async function openAppliedFiles(projectRoot, files) {
+  for (const rel of files) {
+    const abs = path.resolve(projectRoot, rel);
+    if (fs.existsSync(abs)) {
+      try {
+        await vscode.window.showTextDocument(vscode.Uri.file(abs), { preview: false });
+      } catch (_) {
+        // Non-text file or editor closed; nothing to show.
+      }
+    }
+  }
+}
+
 function getTokenSavingFromItem(item) {
   const tokens = item && item.tokens;
   if (!tokens || typeof tokens.saving_pct === 'undefined') {
@@ -196,27 +452,13 @@ function getTokenSavingFromItem(item) {
   return tokens.saving_pct;
 }
 
-function collectBatchReviewItems(summary) {
-  const results = summary && Array.isArray(summary.results) ? summary.results : [];
-  return results.filter(item => {
-    if (!item || item.decision !== 'READY_FOR_HUMAN_REVIEW') {
-      return false;
-    }
-    if (!item.patch_file || typeof item.patch_file !== 'string') {
-      return false;
-    }
-    return fs.existsSync(item.patch_file);
-  });
-}
-
-async function reviewAutoDetectBatch({ channel, config, assemblyLineRoot, env, projectRoot, outputDir, summaryPath }) {
-  const summary = readJsonSafe(summaryPath);
+async function reviewAutoDetectBatch({ channel, config, assemblyLineRoot, env, projectRoot, outputDir, summary }) {
   if (!summary) {
     channel.appendLine('[review] auto_fix_summary.json not found; skipping batch review.');
     return { reviewed: 0, accepted: 0, rejected: 0, failed: 0 };
   }
 
-  const pending = collectBatchReviewItems(summary);
+  const pending = summaryItemsWithPatch(summary, item => item.decision === 'READY_FOR_HUMAN_REVIEW');
   if (!pending.length) {
     channel.appendLine('[review] no READY_FOR_HUMAN_REVIEW items found in auto-fix summary.');
     return { reviewed: 0, accepted: 0, rejected: 0, failed: 0 };
@@ -259,20 +501,13 @@ async function reviewAutoDetectBatch({ channel, config, assemblyLineRoot, env, p
     const current = picked.item;
     reviewed += 1;
 
-    try {
-      const patchDoc = await vscode.workspace.openTextDocument(vscode.Uri.file(current.patch_file));
-      await vscode.window.showTextDocument(patchDoc, { preview: false, preserveFocus: true });
-      channel.appendLine(`[review] opened ${current.patch_file}`);
-    } catch (err) {
-      channel.appendLine(`[review] could not open patch file: ${err instanceof Error ? err.message : String(err)}`);
-    }
-
-    const consent = await vscode.window.showInformationMessage(
-      `Apply validated patch for ${current.file}?`,
-      { modal: true },
-      'Accept',
-      'Reject'
-    );
+    const { consent, files: reviewedFiles } = await askForPatchApproval({
+      channel,
+      projectRoot,
+      patchPath: current.patch_file,
+      label: current.file,
+      savingPct: getTokenSavingFromItem(current),
+    });
 
     const idx = pending.indexOf(current);
     if (idx >= 0) {
@@ -304,6 +539,7 @@ async function reviewAutoDetectBatch({ channel, config, assemblyLineRoot, env, p
     if (applyCode === 0) {
       accepted += 1;
       channel.appendLine(`[review] accepted and applied ${current.file}`);
+      await openAppliedFiles(projectRoot, reviewedFiles);
     } else {
       failed += 1;
       channel.appendLine(`[review] apply failed for ${current.file} (code ${applyCode})`);
@@ -400,21 +636,11 @@ function resolveTargetFileFromActiveEditor(projectRootPath) {
 }
 
 async function runPipelineFixCommand(inputTask) {
-  const workspaceRoot = getWorkspaceRoot();
-  if (!workspaceRoot) {
-    vscode.window.showErrorMessage('Copilot LM Bridge: open a workspace folder first.');
+  const paths = resolveRunPaths();
+  if (!paths) {
     return;
   }
-
-  const config = getConfig();
-  const projectRoot = resolveConfigPath(workspaceRoot, config.projectRoot);
-  const assemblyLineRoot = resolveConfigPath(workspaceRoot, config.assemblyLineRoot);
-  const proxyClientPath = resolveProxyClientPath(assemblyLineRoot, config.proxyClientPath);
-
-  if (!fs.existsSync(projectRoot)) {
-    vscode.window.showErrorMessage(`Copilot LM Bridge: project root not found: ${projectRoot}`);
-    return;
-  }
+  const { config, projectRoot, assemblyLineRoot, proxyClientPath, outputDir } = paths;
 
   if (!fs.existsSync(proxyClientPath)) {
     vscode.window.showErrorMessage(`Copilot LM Bridge: proxy client not found: ${proxyClientPath}`);
@@ -450,10 +676,6 @@ async function runPipelineFixCommand(inputTask) {
 
   const channel = vscode.window.createOutputChannel('AI Code Assembly Line');
   channel.show(true);
-
-  const outputDir = path.isAbsolute(config.outputDir)
-    ? config.outputDir
-    : path.resolve(projectRoot, config.outputDir);
 
   const precheck = await runPrecheckGate({
     workspaceRoot,
@@ -514,7 +736,7 @@ async function runPipelineFixCommand(inputTask) {
       globalSidebarProvider.appendLog(`[LLM] Nhận bản vá thành công.\n`);
     }
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = errorMessage(err);
     vscode.window.showErrorMessage(`Copilot LM Bridge patch generation failed: ${message}`);
     if (globalSidebarProvider) {
       globalSidebarProvider.appendLog(`[LỖI] Sinh bản vá thất bại: ${message}\n`);
@@ -571,53 +793,36 @@ async function runPipelineFixCommand(inputTask) {
     channel.appendLine(`[pipeline] token saving: ${savingPct}%`);
   }
 
+  const patchDiffPath = path.join(outputDir, 'patch.diff');
   if (decision !== 'READY_FOR_HUMAN_REVIEW') {
-    vscode.window.showWarningMessage(
-      `AI Code Assembly Line finished with decision ${decision}.${typeof savingPct !== 'undefined' ? ` Token saving: ${savingPct}%` : ''}`
-    );
     if (globalSidebarProvider) {
       globalSidebarProvider.appendLog(`\n[Kết quả] Kiểm thử thất bại. Quyết định: ${decision}\n`);
+    }
+    const hasPatch = isNonEmptyFile(patchDiffPath);
+    const choice = await vscode.window.showWarningMessage(
+      `AI Code Assembly Line finished with decision ${decision}.${typeof savingPct !== 'undefined' ? ` Token saving: ${savingPct}%` : ''}`,
+      ...(hasPatch ? ['View patch (read-only)'] : [])
+    );
+    if (choice === 'View patch (read-only)') {
+      await showFailedPatch({
+        channel,
+        projectRoot,
+        patchPath: patchDiffPath,
+        label: targetFile,
+        reason: runLog.failure_reason,
+        decision,
+      });
     }
     return;
   }
 
-  const patchDiffPath = path.join(outputDir, 'patch.diff');
-  if (fs.existsSync(patchDiffPath)) {
-    try {
-      const patchDoc = await vscode.workspace.openTextDocument(vscode.Uri.file(patchDiffPath));
-      await vscode.window.showTextDocument(patchDoc, { preview: false, preserveFocus: true });
-      channel.appendLine(`[review] opened validated patch: ${patchDiffPath}`);
-    } catch (err) {
-      channel.appendLine(`[review] could not open patch diff: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  let consent;
-  if (globalSidebarProvider) {
-    globalSidebarProvider.appendLog(`\n[Chờ Duyệt] Bản vá kiểm định xong. Đang chờ bạn phê duyệt...\n`);
-    consent = await new Promise((resolve) => {
-      globalSidebarProvider.showReview(targetFile, savingPct || 'n/a', (decision) => {
-        resolve(decision);
-      });
-      // Also show standard information message
-      vscode.window.showInformationMessage(
-        `Validated patch is ready. Review patch.diff, then choose Accept or Reject.${typeof savingPct !== 'undefined' ? ` (Token saving: ${savingPct}%)` : ''}`,
-        { modal: true },
-        'Accept',
-        'Reject'
-      ).then(res => {
-        if (res) resolve(res);
-      });
-    });
-    globalSidebarProvider.hideReview();
-  } else {
-    consent = await vscode.window.showInformationMessage(
-      `Validated patch is ready. Review patch.diff, then choose Accept or Reject.${typeof savingPct !== 'undefined' ? ` (Token saving: ${savingPct}%)` : ''}`,
-      { modal: true },
-      'Accept',
-      'Reject'
-    );
-  }
+  const { consent, files: reviewedFiles } = await askForPatchApproval({
+    channel,
+    projectRoot,
+    patchPath: patchDiffPath,
+    label: targetFile,
+    savingPct,
+  });
 
   if (consent !== 'Accept') {
     channel.appendLine('[pipeline] user rejected source apply.');
@@ -643,6 +848,7 @@ async function runPipelineFixCommand(inputTask) {
     if (globalSidebarProvider) {
       globalSidebarProvider.appendLog(`[Hoàn Thành] Bản vá đã được áp dụng thành công!\n`);
     }
+    await openAppliedFiles(projectRoot, reviewedFiles);
   } else {
     vscode.window.showErrorMessage(`Validated apply step failed (code ${applyCode}).`);
     if (globalSidebarProvider) {
@@ -652,21 +858,11 @@ async function runPipelineFixCommand(inputTask) {
 }
 
 async function runAutoDetectFixCommand() {
-  const workspaceRoot = getWorkspaceRoot();
-  if (!workspaceRoot) {
-    vscode.window.showErrorMessage('Copilot LM Bridge: open a workspace folder first.');
+  const paths = resolveRunPaths();
+  if (!paths) {
     return;
   }
-
-  const config = getConfig();
-  const projectRoot = resolveConfigPath(workspaceRoot, config.projectRoot);
-  const assemblyLineRoot = resolveConfigPath(workspaceRoot, config.assemblyLineRoot);
-  const proxyClientPath = resolveProxyClientPath(assemblyLineRoot, config.proxyClientPath);
-
-  if (!fs.existsSync(projectRoot)) {
-    vscode.window.showErrorMessage(`Copilot LM Bridge: project root not found: ${projectRoot}`);
-    return;
-  }
+  const { config, projectRoot, assemblyLineRoot, proxyClientPath, outputDir } = paths;
 
   const autoFixScriptPath = path.resolve(assemblyLineRoot, 'tools', 'auto_fix_project.py');
   if (!fs.existsSync(autoFixScriptPath)) {
@@ -684,35 +880,19 @@ async function runAutoDetectFixCommand() {
   const channel = vscode.window.createOutputChannel('AI Code Assembly Line - Auto-Fix');
   channel.show(true);
 
-  const env = {
-    ...process.env,
-    LLM_BACKEND: 'proxy_command',
-    LLM_PROXY_COMMAND: `${config.pythonCommand} "${proxyClientPath}"`,
-    LM_BRIDGE_URL: `http://${config.host}:${config.port}/patch`,
-    PYTHONIOENCODING: 'utf-8',
-    PYTHONUTF8: '1',
-    USE_DOCKER: '0',
-  };
-  if (config.setPythonPath) {
-    const sourceRoot = path.join(assemblyLineRoot, 'src');
-    if (fs.existsSync(sourceRoot)) {
-      env.PYTHONPATH = sourceRoot;
-    }
-  }
-
-  const outputDir = path.isAbsolute(config.outputDir)
-    ? config.outputDir
-    : path.resolve(projectRoot, config.outputDir);
+  const env = createPipelineEnv(config, assemblyLineRoot, proxyClientPath);
 
   const args = [
     autoFixScriptPath,
     '--project', projectRoot,
     '--output', outputDir,
+    // Never write to source before the human approves the patch inline.
+    '--no-apply-source',
   ];
 
   channel.appendLine(`[auto-detect] engine_root=${assemblyLineRoot}`);
   channel.appendLine(`[auto-detect] project_root=${projectRoot}`);
-  channel.appendLine('[auto-detect] direct apply mode enabled: passing fixes are written to source files.');
+  channel.appendLine('[auto-detect] review mode: passing fixes are applied only after you approve them.');
   channel.appendLine('[auto-detect] local runner only (USE_DOCKER=0).');
   channel.appendLine(`[auto-detect] Starting auto-detect and fix...\n`);
 
@@ -745,7 +925,7 @@ async function runAutoDetectFixCommand() {
       globalSidebarProvider.appendLog(`\n[Auto-Detect] Quá trình quét hoàn tất với code: ${code}\n`);
     }
 
-    const summaryPath = path.join(outputDir, 'auto_fix_summary.json');
+    const summary = readJsonSafe(path.join(outputDir, 'auto_fix_summary.json'));
     const review = await reviewAutoDetectBatch({
       channel,
       config,
@@ -753,7 +933,7 @@ async function runAutoDetectFixCommand() {
       env,
       projectRoot,
       outputDir,
-      summaryPath,
+      summary,
     });
 
     const reviewSummary = `Reviewed: ${review.reviewed}, Accepted: ${review.accepted}, Rejected: ${review.rejected}, Failed apply: ${review.failed}.`;
@@ -762,6 +942,8 @@ async function runAutoDetectFixCommand() {
     } else {
       vscode.window.showWarningMessage(`AI Code Assembly Line auto-fix finished with issues (code ${code}). ${reviewSummary} Check output for details.`);
     }
+
+    await reviewFailedBatch({ channel, projectRoot, summary });
   });
 }
 
@@ -781,6 +963,8 @@ function parseJsonBody(req) {
   });
 }
 
+let warnedFallbackFamily;
+
 async function selectModel() {
   const { family } = getConfig();
   let models = [];
@@ -793,6 +977,13 @@ async function selectModel() {
 
   if (!models.length) {
     models = await vscode.lm.selectChatModels({ vendor: 'copilot' });
+    if (models.length && globalSidebarProvider && warnedFallbackFamily !== family) {
+      warnedFallbackFamily = family;
+      globalSidebarProvider.appendLog(
+        `[Model] Không tìm thấy family "${family}", dùng tạm ${models[0].name} (${models[0].family}). `
+          + 'Chạy lệnh "Copilot LM Bridge: Select Copilot Model" để chọn.\n'
+      );
+    }
   }
 
   if (!models.length) {
@@ -800,6 +991,46 @@ async function selectModel() {
   }
 
   return models[0];
+}
+
+/** List the Copilot chat models this account can use and save the chosen family. */
+async function selectModelCommand() {
+  const models = await vscode.lm.selectChatModels({ vendor: 'copilot' });
+  if (!models.length) {
+    vscode.window.showWarningMessage(
+      'No Copilot language model available. Sign in to Copilot and run "Copilot LM Bridge: Request Copilot Consent" first.'
+    );
+    return;
+  }
+  const current = getConfig().family;
+  const seen = new Set();
+  const picks = [];
+  for (const m of models) {
+    if (seen.has(m.family)) {
+      continue;
+    }
+    seen.add(m.family);
+    picks.push({
+      label: `${m.family === current ? '$(check) ' : ''}${m.name}`,
+      name: m.name,
+      description: `family: ${m.family}`,
+      detail: `id: ${m.id} · max input tokens: ${m.maxInputTokens}`,
+      family: m.family,
+    });
+  }
+  const picked = await vscode.window.showQuickPick(picks, {
+    title: 'Copilot model used by the Assembly Line bridge',
+    placeHolder: `Current family: ${current}`,
+  });
+  if (!picked) {
+    return;
+  }
+  await vscode.workspace.getConfiguration('copilotLmBridge').update(
+    'family',
+    picked.family,
+    getWorkspaceRoot() ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global
+  );
+  vscode.window.showInformationMessage(`Copilot LM Bridge will now use ${picked.name} (family ${picked.family}).`);
 }
 
 async function runModelRequest(payload) {
@@ -851,7 +1082,7 @@ async function startServer() {
       const patch = await runModelRequest(payload);
       return writeJson(res, 200, { patch });
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = errorMessage(err);
       return writeJson(res, 500, { error: message });
     }
   });
@@ -882,7 +1113,7 @@ async function requestConsent() {
     await selectModel();
     vscode.window.showInformationMessage('Copilot model is available for Copilot LM Bridge.');
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = errorMessage(err);
     vscode.window.showWarningMessage(`Copilot LM Bridge: ${message}`);
   }
 }
@@ -1395,6 +1626,7 @@ class SidebarProvider {
 }
 
 async function activate(context) {
+  inlineReview.init(context);
   globalSidebarProvider = new SidebarProvider(context);
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(
@@ -1418,7 +1650,7 @@ async function activate(context) {
         await startServer();
         vscode.window.showInformationMessage('Copilot LM Bridge server started.');
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = errorMessage(err);
         vscode.window.showErrorMessage(`Failed to start Copilot LM Bridge: ${message}`);
       }
       if (globalSidebarProvider) {
@@ -1433,7 +1665,7 @@ async function activate(context) {
         await stopServer();
         vscode.window.showInformationMessage('Copilot LM Bridge server stopped.');
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = errorMessage(err);
         vscode.window.showErrorMessage(`Failed to stop Copilot LM Bridge: ${message}`);
       }
       if (globalSidebarProvider) {
@@ -1446,33 +1678,27 @@ async function activate(context) {
     vscode.commands.registerCommand('copilotLmBridge.requestConsent', requestConsent)
   );
 
-  context.subscriptions.push(
-    vscode.commands.registerCommand('copilotLmBridge.runPipelineFix', async () => {
+  const commands = [
+    ['copilotLmBridge.runPipelineFix', () => runPipelineFixCommand(), 'Copilot LM Bridge pipeline run failed'],
+    ['copilotLmBridge.autoDetectFix', runAutoDetectFixCommand, 'Copilot LM Bridge auto-detect failed'],
+    ['copilotLmBridge.selectModel', selectModelCommand, 'Could not list Copilot models'],
+    ['assemblyLine.review.showFailed', showFailedPatchesCommand, 'Could not show failed AI patches'],
+  ];
+  for (const [id, run, failure] of commands) {
+    context.subscriptions.push(vscode.commands.registerCommand(id, async () => {
       try {
-        await runPipelineFixCommand();
+        await run();
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        vscode.window.showErrorMessage(`Copilot LM Bridge pipeline run failed: ${message}`);
+        vscode.window.showErrorMessage(`${failure}: ${errorMessage(err)}`);
       }
-    })
-  );
-
-  context.subscriptions.push(
-    vscode.commands.registerCommand('copilotLmBridge.autoDetectFix', async () => {
-      try {
-        await runAutoDetectFixCommand();
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        vscode.window.showErrorMessage(`Copilot LM Bridge auto-detect failed: ${message}`);
-      }
-    })
-  );
+    }));
+  }
 
   if (getConfig().autoStart) {
     try {
       await startServer();
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = errorMessage(err);
       vscode.window.showWarningMessage(`Copilot LM Bridge auto-start failed: ${message}`);
     }
   }

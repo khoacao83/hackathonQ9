@@ -3,6 +3,8 @@ from pathlib import Path
 
 import pytest
 
+from assembly_line.sandbox.workspace import SANDBOX_IGNORE
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEMO_PROJECT = REPO_ROOT / "demo_project"
 
@@ -14,7 +16,7 @@ def demo_copy(tmp_path: Path) -> Path:
     shutil.copytree(
         DEMO_PROJECT,
         dest,
-        ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.pyc"),
+        ignore=SANDBOX_IGNORE,
     )
     return dest
 

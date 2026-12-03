@@ -39,6 +39,20 @@ def normalize_rel(path_value: str) -> str:
 _normalize_rel = normalize_rel
 
 
+def normalize_patch(patch_text: str) -> str:
+    """
+    Canonical form of a patch from any source (model output, --patch-file, MCP):
+    LF line endings and no trailing whitespace. Models often end lines with a
+    markdown hard-break ("  "), which makes git look for a file named "x.py  "
+    and breaks context matching. A whitespace-only context line stays " ".
+    """
+    lines = []
+    for line in patch_text.replace("\r\n", "\n").split("\n"):
+        stripped = line.rstrip()
+        lines.append(stripped if stripped or not line.startswith(" ") else " ")
+    return "\n".join(lines)
+
+
 def glob_match(rel: str, pattern: str) -> bool:
     """fnmatch that also lets `**/x` match `x` at the project root."""
     pattern = pattern.strip().replace("\\", "/")
